@@ -74,9 +74,10 @@ Agent 在任务执行过程中发现的条目应遵循以下格式：
   - 钉版必须写进 requirements 显式约束；CI 先由 `scripts/install_local_wheels.py` 校验 `SHA256SUMS` 与哈希锁，再统一按 `requirements-dev.lock`/`requirements-rust.lock` 安装，禁止无哈希预安装
   - 沙箱 Python 3.11 不得 pip install 真实 SDK（setuptools>=77 需 3.12）；测试涉及 p115client 时用 patch.dict / conftest stub_modules 注入假模块；真实 SDK 冒烟改用 uv 3.14 venv，2026-11-25 以 `combined/wheels/` 实际 wheel 装机验证 292 用例全绿、逐文件 standalone 全绿
   - 升级踩坑记录：p115client 0.0.9.7.8.3 的 METADATA 把 `python-http_request` 下限提到 0.1.7.2，不能只换 p115client/httpfile 两个轮包
+  - PyInstaller onefile 打包 p115client 0.0.9.8 时，`--collect-submodules` 与 `--copy-metadata` 仍不足以支持其 `util._load_all_sub_modules()`：该函数用 `Path(__file__).parent.iterdir()` 动态发现子模块，编译模块位于 PYZ 时临时解压目录没有真实包目录，会报 `FileNotFoundError: ...\_MEI...\p115client` 并卡住冒烟。`combined/build_exe.py` 必须额外加入 `--add-data <p115client包目录>:p115client`；2026-12-08 已用 Linux onefile 完整冒烟验证
 
 ### 发版流程与测试环境约束
-- Date: 2026-10-05
+- Date: 2026-10-05（2026-12-08 补充冻结 exe 排错）
 - Context: Agent 在执行 20261003 发版与 CI 加固任务时发现
 - Category: 运维部署
 - Instructions:
@@ -84,6 +85,8 @@ Agent 在任务执行过程中发现的条目应遵循以下格式：
   - release workflow 首步版本一致性校验：tag 名（去 v/-/_ 归一）必须等于 CHANGELOG 顶部 `## [YYYY-MM-DD]` 日期段日期，否则流水线失败；发版前确认顶部未发布日期段就是目标日期
   - 同日多次发布用序号 tag（`YYYYMMDD-2` 起，序号 1-99 且从 1 开始），校验只比对主日期；同日新改动追加进 CHANGELOG 同一日期节（Release 说明取顶部日期节全文，天然包含累计内容）
   - 发版或推送后应检查失败 job 日志定位根因，勿假定流水线必绿
+  - Windows 冻结 exe 冒烟不要用 `subprocess.run(capture_output=True)`：onefile 启动器/子进程可能持有管道导致永久等待。应将 stdout/stderr 重定向到文件，设置 `PYTHONIOENCODING=utf-8` 与 `PYTHONUTF8=1`，用 `Popen.wait(timeout=...)`；超时或服务停止时 Windows 用 `taskkill /PID <pid> /T /F` 清理进程树。调用前把 exe 路径 `resolve()` 为绝对路径，再设置 `cwd=exe.parent`，避免 Linux 下相对路径二次拼接
+  - 冻结 exe 的 `--sdk-smoke` 应在版本检查、依赖导入、客户端封装初始化前打印阶段信息并 `flush=True`；超时错误附带 stdout/stderr，可直接定位卡在 p115client 动态导入还是 wrapper 初始化。发布门禁 PowerShell 的 `gh run list` 输出必须先 `ConvertFrom-Json` 后再遍历
   - 本地沙箱为 Python 3.11，p115client 系列依赖要求 setuptools>=77（需 3.12）装不上真实 SDK；测试涉及 p115client 时一律用 patch.dict / conftest 的 stub_modules 注入假模块，不得在沙箱 pip install 真实 SDK
   - 沙箱内只有 `python3`，`python` 命令不存在（2026-11-09 复现 zsh: command not found）；门禁与测试命令一律写 `python3 -m pytest`
   - 新会话沙箱默认没有门禁工具链：`ruff`、`pytest`、`pytest-asyncio`、`httpx`、`fastapi`、`uvicorn`、`websockets`、`qrcode`、`Pillow` 都要先装（`pip install --break-system-packages`），否则 ruff 报 command not found、pytest 收集阶段直接 ModuleNotFoundError；local-only 依赖（p115client、p115cipher、p115pickcode、full_strm_sync）跳过不装
