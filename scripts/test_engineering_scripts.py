@@ -448,12 +448,21 @@ def test_frozen_sdk_smoke_uses_sdk_flag_and_timeout(tmp_path, monkeypatch) -> No
     module = _load_script("smoke_frozen_exe.py")
     observed = {}
 
-    def fake_run(command, **kwargs):
-        observed["command"] = command
-        observed["timeout"] = kwargs["timeout"]
-        return subprocess.CompletedProcess(command, 0, "SDK smoke OK", "")
+    class FakeProcess:
+        pid = 1234
+        returncode = 0
 
-    monkeypatch.setattr(module.subprocess, "run", fake_run)
+        def wait(self, timeout):
+            observed["timeout"] = timeout
+            return self.returncode
+
+    def fake_popen(command, **kwargs):
+        observed["command"] = command
+        kwargs["stdout"].write("SDK smoke OK")
+        kwargs["stdout"].flush()
+        return FakeProcess()
+
+    monkeypatch.setattr(module.subprocess, "Popen", fake_popen)
     exe = tmp_path / "app.exe"
 
     module._check_sdk_smoke(exe)
@@ -467,11 +476,20 @@ def test_frozen_sdk_smoke_failure_is_fatal(tmp_path, monkeypatch) -> None:
     冻结 exe SDK 冒烟非零退出应失败
     """
     module = _load_script("smoke_frozen_exe.py")
-    monkeypatch.setattr(
-        module.subprocess,
-        "run",
-        lambda command, **_kwargs: subprocess.CompletedProcess(command, 1, "", "broken"),
-    )
+
+    class FakeProcess:
+        pid = 1234
+        returncode = 1
+
+        def wait(self, timeout):
+            return self.returncode
+
+    def fake_popen(_command, **kwargs):
+        kwargs["stderr"].write("broken")
+        kwargs["stderr"].flush()
+        return FakeProcess()
+
+    monkeypatch.setattr(module.subprocess, "Popen", fake_popen)
 
     with pytest.raises(RuntimeError, match="SDK 冻结 exe 冒烟失败"):
         module._check_sdk_smoke(tmp_path / "app.exe")
@@ -513,6 +531,7 @@ def test_release_requires_completed_successful_ci_for_same_commit() -> None:
     assert "actions: read" in release
     assert "Require successful CI for this commit" in release
     assert "gh run list --workflow ci.yml --commit $env:GITHUB_SHA" in release
+    assert "ConvertFrom-Json" in release
     assert '$_.status -eq "completed"' in release
     assert '$_.conclusion -eq "success"' in release
     assert '$_.headSha -eq $env:GITHUB_SHA' in release

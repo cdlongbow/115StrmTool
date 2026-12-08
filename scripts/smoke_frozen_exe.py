@@ -7,6 +7,7 @@ import os
 import subprocess
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Dict
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -83,6 +84,22 @@ def _check_endpoints(base_url: str, token: str, version: str, timeout: float) ->
     raise TimeoutError(f"Web/API/健康检查/版本冒烟失败: {last_error}")
 
 
+def _kill_process_tree(process: subprocess.Popen) -> None:
+    """
+    终止被测进程及其子进程，避免 onefile 启动器残留
+
+    :param process (subprocess.Popen): 被测进程
+    """
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+            capture_output=True,
+            check=False,
+        )
+    elif process.poll() is None:
+        process.kill()
+
+
 def _check_cli_smoke(exe_path: Path, flag: str, label: str) -> None:
     """
     执行冻结 exe 的指定契约冒烟参数并校验退出码
@@ -94,21 +111,34 @@ def _check_cli_smoke(exe_path: Path, flag: str, label: str) -> None:
     :return None:
     """
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    result = subprocess.run(
-        [str(exe_path), flag],
-        cwd=str(exe_path.parent),
-        capture_output=True,
-        text=True,
-        timeout=30,
-        creationflags=creationflags,
-    )
-    if result.returncode != 0:
+    with TemporaryDirectory(prefix="strm-cli-smoke-") as temp_dir:
+        stdout_path = Path(temp_dir) / "stdout.txt"
+        stderr_path = Path(temp_dir) / "stderr.txt"
+        with stdout_path.open("w", encoding="utf-8") as stdout_file, stderr_path.open(
+            "w", encoding="utf-8"
+        ) as stderr_file:
+            process = subprocess.Popen(
+                [str(exe_path), flag],
+                cwd=str(exe_path.parent),
+                stdout=stdout_file,
+                stderr=stderr_file,
+                creationflags=creationflags,
+            )
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                _kill_process_tree(process)
+                process.wait(timeout=5)
+                raise TimeoutError(f"{label} 冻结 exe 冒烟超时")
+        stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace")
+        stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
+    if process.returncode != 0:
         raise RuntimeError(
             f"{label} 冻结 exe 冒烟失败: "
-            f"exit={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+            f"exit={process.returncode} stdout={stdout_text!r} stderr={stderr_text!r}"
         )
-    if result.stdout.strip():
-        print(result.stdout.strip())
+    if stdout_text.strip():
+        print(stdout_text.strip())
 
 
 def _check_sdk_smoke(exe_path: Path) -> None:
@@ -142,11 +172,14 @@ def _stop_process(process: subprocess.Popen) -> None:
     :return None:
     """
     if process.poll() is None:
-        process.terminate()
+        if os.name == "nt":
+            _kill_process_tree(process)
+        else:
+            process.terminate()
     try:
         process.wait(timeout=10)
     except subprocess.TimeoutExpired:
-        process.kill()
+        _kill_process_tree(process)
         process.wait(timeout=5)
     if process.poll() is None:
         raise TimeoutError("冒烟进程未能在超时内退出")
