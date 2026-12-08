@@ -576,6 +576,57 @@ class StrmGenerator:
         logger.info("已删除残留附属文件: %s", path)
         return True
 
+    def _cleanup_root_with_empty_confirmation(
+        self,
+        pan_path: str,
+        history_id: int,
+        root_file_count: int,
+        seen_pickcodes: set,
+        conflicting_paths: set,
+    ) -> Tuple[int, int, bool]:
+        """
+        按空根二次确认规则清理单个同步根
+
+        :param pan_path (str): 网盘同步根路径
+        :param history_id (int): 当前同步历史 ID
+        :param root_file_count (int): 本轮扫描到的文件总数
+        :param seen_pickcodes (set): 本轮见到的媒体 pickcode
+        :param conflicting_paths (set): 本地路径冲突集合
+
+        :return Tuple: 删除数、失败数、是否因首次空根跳过
+        """
+        records = db.get_active_files_by_parent(pan_path)
+        if not records:
+            db.clear_empty_cleanup_pending(pan_path)
+            return 0, 0, False
+        if root_file_count > 0:
+            db.clear_empty_cleanup_pending(pan_path)
+        elif db.mark_empty_cleanup_pending(pan_path, history_id):
+            note = f"{pan_path} 扫描为空，残留清理待二次确认"
+            logger.info(note)
+            if note not in self._sync_notes:
+                self._sync_notes.append(note)
+            return 0, 0, True
+
+        deleted = 0
+        failed = 0
+        for record in records:
+            if record["pickcode"] in seen_pickcodes:
+                continue
+            if _local_path_key(Path(record["local_strm_path"])) in conflicting_paths:
+                continue
+            if self._delete_media_files(
+                Path(record["local_strm_path"]),
+                record["pickcode"],
+                record.get("file_name", ""),
+            ):
+                db.mark_file_deleted(record["pickcode"])
+                deleted += 1
+            else:
+                failed += 1
+        db.clear_empty_cleanup_pending(pan_path)
+        return deleted, failed, False
+
     def _all_enabled_roots_scanned(
         self, path_mappings: List[Dict[str, str]], scanned_roots: set
     ) -> bool:
@@ -860,6 +911,8 @@ class StrmGenerator:
             rust_items = []
             seen_pickcodes: set = set()
             scanned_roots: set = set()
+            failed_roots: set = set()
+            root_file_counts: Dict[str, int] = {}
             conflicting_paths: set = set()
             path_owners = self._collect_path_owners(path_mappings)
 
@@ -881,6 +934,7 @@ class StrmGenerator:
                             break
                         if attr.get("is_dir"):
                             continue
+                        root_file_counts[pan_path] = root_file_counts.get(pan_path, 0) + 1
                         name = attr.get("name", "")
                         ext = Path(name).suffix.lower()
                         pickcode = attr.get("pickcode", "")
@@ -944,6 +998,7 @@ class StrmGenerator:
                 except Exception as e:
                     logger.error("同步目录失败 %s: %s", pan_path, e, exc_info=True)
                     total_failed += 1
+                    failed_roots.add(pan_path)
                     note = f"{pan_path} 扫描失败，已跳过该目录残留清理"
                     if note not in self._sync_notes:
                         self._sync_notes.append(note)
@@ -972,7 +1027,11 @@ class StrmGenerator:
                 total_new = len(all_files)
             total_count = total_new
 
-            if self._cleanup_deleted and not self._cancel_flag.is_set():
+            for failed_root in failed_roots:
+                db.clear_empty_cleanup_pending(failed_root)
+            if not self._cleanup_deleted or self._cancel_flag.is_set():
+                db.clear_all_empty_cleanup_pending()
+            else:
                 cleanup_roots = scanned_roots
                 if not all_files and (
                     total_failed or not self._all_enabled_roots_scanned(path_mappings, scanned_roots)
@@ -984,20 +1043,15 @@ class StrmGenerator:
                     pan_path = mapping["from"]
                     if pan_path not in cleanup_roots:
                         continue
-                    for record in db.get_active_files_by_parent(pan_path):
-                        if record["pickcode"] in seen_pickcodes:
-                            continue
-                        if _local_path_key(Path(record["local_strm_path"])) in conflicting_paths:
-                            continue
-                        if self._delete_media_files(
-                            Path(record["local_strm_path"]),
-                            record["pickcode"],
-                            record.get("file_name", ""),
-                        ):
-                            db.mark_file_deleted(record["pickcode"])
-                            total_deleted += 1
-                        else:
-                            total_failed += 1
+                    deleted, failed, _ = self._cleanup_root_with_empty_confirmation(
+                        pan_path,
+                        history_id,
+                        root_file_counts.get(pan_path, 0),
+                        seen_pickcodes,
+                        conflicting_paths,
+                    )
+                    total_deleted += deleted
+                    total_failed += failed
 
             if self._cancel_flag.is_set():
                 db.finish_sync_history(
@@ -1112,6 +1166,8 @@ class StrmGenerator:
             path_owners: Dict[str, set] = {}
             conflicting_paths: set = set()
             scanned_roots: set = set()
+            failed_roots: set = set()
+            root_file_counts: Dict[str, int] = {}
 
             for mapping in path_mappings:
                 if mapping.get("enabled") is False:
@@ -1149,6 +1205,7 @@ class StrmGenerator:
                             break
                         if attr.get("is_dir"):
                             continue
+                        root_file_counts[pan_path] = root_file_counts.get(pan_path, 0) + 1
                         name = attr.get("name", "")
                         ext = Path(name).suffix.lower()
                         pickcode = attr.get("pickcode", "")
@@ -1298,6 +1355,7 @@ class StrmGenerator:
                 except Exception as e:
                     logger.error("增量同步目录失败 %s: %s", pan_path, e, exc_info=True)
                     total_failed += 1
+                    failed_roots.add(pan_path)
                     note = f"{pan_path} 扫描失败，已跳过该目录残留清理"
                     if note not in self._sync_notes:
                         self._sync_notes.append(note)
@@ -1305,7 +1363,10 @@ class StrmGenerator:
                     if not self._cancel_flag.is_set():
                         scanned_roots.add(pan_path)
 
-            if not self._cancel_flag.is_set():
+            for failed_root in failed_roots:
+                db.clear_empty_cleanup_pending(failed_root)
+            if not self._cleanup_deleted or self._cancel_flag.is_set():
+                db.clear_all_empty_cleanup_pending()
                 deleted_pickcodes = [
                     pc
                     for pc in all_existing
@@ -1322,18 +1383,22 @@ class StrmGenerator:
                     logger.info(note)
                     if note not in self._sync_notes:
                         self._sync_notes.append(note)
-                else:
-                    for pc in deleted_pickcodes:
-                        entry = all_existing[pc]
-                        if self._delete_media_files(
-                            Path(entry["local_strm_path"]),
-                            entry["pickcode"],
-                            entry.get("file_name", ""),
-                        ):
-                            db.mark_file_deleted(pc)
-                            total_deleted += 1
-                        else:
-                            total_failed += 1
+            else:
+                for mapping in path_mappings:
+                    if mapping.get("enabled") is False:
+                        continue
+                    pan_path = mapping["from"]
+                    if pan_path not in scanned_roots:
+                        continue
+                    deleted, failed, _ = self._cleanup_root_with_empty_confirmation(
+                        pan_path,
+                        history_id,
+                        root_file_counts.get(pan_path, 0),
+                        seen_pickcodes,
+                        conflicting_paths,
+                    )
+                    total_deleted += deleted
+                    total_failed += failed
 
             failed_renames = self._apply_renames(
                 renames, all_existing, all_new_files, scanned_roots

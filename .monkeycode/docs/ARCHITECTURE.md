@@ -227,7 +227,7 @@ sequenceDiagram
 115 CDN 的下载 URL 与请求时的 User-Agent 绑定。使用 `p115cipher` 加密 `pick_code`，通过 `proapi.115.com/android/2.0/ufile/download` 接口获取 URL，确保 URL 与客户端 UA 一致。
 
 ### 多端播放副本（same_playback）
-115 对单个文件的并发下载有限制，多台设备同时播放同一文件时，后来者获取播放地址会失败。开启多端播放后，跳转服务以缓存前缀 `pickcode:` 统计该文件当前已有的独立 UA 回源记录；检测到并发时通过 `fs_copy`（405 时降级 `fs_copy_app`）把文件复制到网盘副本目录（默认 `/多端播放`，缺失时自动创建），用副本 pickcode 换取独立播放地址，取址结束后延迟 5 秒延迟删除副本。复制失败或目录解析失败时静默回退原文件，保证播放可用优先。
+115 对单个文件的并发下载有限制，多台设备同时播放同一文件时，后来者获取播放地址会失败。开启多端播放后，跳转服务以“设备会话 + UA”构造缓存与并发键，优先使用 `X-STRM-Session-Id`、`X-Emby-Device-Id`、`X-Device-ID`，缺少设备标识时回退客户端 IP；检测到其他会话时通过 `fs_copy`（405 时降级 `fs_copy_app`）把文件复制到网盘副本目录（默认 `/多端播放`，缺失时自动创建），用副本 pickcode 换取独立播放地址，取址结束后至少保留 30 秒再删除副本。复制失败或目录解析失败时静默回退原文件，保证播放可用优先。
 
 ### API 限速与异常收口
 115 各 API 端点按 `DEFAULT_ENDPOINT_COOLDOWNS` 配置最小调用间隔，`utils.RateLimiter` 按固定间隔串行化同一端点的并发调用；客户端封装层的业务方法统一使用 `utils.capture_exceptions` 装饰器收口异常（记录日志并返回默认值），避免失败路径散落 try/except。Web API 返回 405（风控）时，目录创建/复制/删除等操作通过 `_call_with_405_fallback` 自动切换到对应的 App API。

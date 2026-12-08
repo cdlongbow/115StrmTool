@@ -1,7 +1,45 @@
 """
 Proxy App 模块级函数测试：核心逻辑单元测试
 """
+from types import SimpleNamespace
 from unittest.mock import MagicMock
+
+
+class TestPlaybackSessionIdentity:
+
+    def _request(self, headers, host="192.168.1.10"):
+        return SimpleNamespace(
+            headers=headers,
+            client=SimpleNamespace(host=host),
+        )
+
+    def test_device_id_changes_session(self):
+        from proxy_app import _playback_session_id
+        first = _playback_session_id(self._request({"x-emby-device-id": "device-a"}))
+        second = _playback_session_id(self._request({"x-emby-device-id": "device-b"}))
+        assert first != second
+
+    def test_same_device_is_stable(self):
+        from proxy_app import _playback_session_id
+        request = self._request({"x-emby-device-id": "device-a"})
+        assert _playback_session_id(request) == _playback_session_id(request)
+
+    def test_ip_fallback(self):
+        from proxy_app import _playback_session_id
+        first = _playback_session_id(self._request({}, "192.168.1.10"))
+        second = _playback_session_id(self._request({}, "192.168.1.11"))
+        assert first != second
+
+    def test_cdn_headers_exclude_device_session(self):
+        from proxy_app import _build_media_upstream_headers
+        request = self._request({
+            "user-agent": "Emby",
+            "x-strm-session-id": "session",
+            "x-emby-device-id": "device-a",
+        })
+        headers = _build_media_upstream_headers(request)
+        assert "x-strm-session-id" not in headers
+        assert "x-emby-device-id" not in headers
 
 
 class TestApplyPinRules:

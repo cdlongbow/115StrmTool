@@ -74,7 +74,7 @@ python build_exe.py
 | `p115.strm_url_prefix` | `http://192.168.2.100:3333` | STRM 文件中的跳转 URL 前缀 |
 | `p115.rmt_mediaext` | `mp4,mkv,ts,...` | STRM 生成的媒体扩展名 |
 | `p115.overwrite_mode` | `never` | STRM 覆盖模式（never/always） |
-| `p115.same_playback` | `false` | 多端播放开关（并发播放时复制副本换取独立播放地址） |
+| `p115.same_playback` | `false` | 多端播放开关（按设备会话 + UA 识别并发，同 UA 不同设备也复制副本） |
 | `p115.same_playback_dir` | `/多端播放` | 多端播放副本存放的网盘目录 |
 | `p115.fast_scan` | `true` | 快速整树扫描开关（递归整树端点不可用时自动回退逐目录遍历） |
 | `p115.use_rust` | `false` | 可选 Rust 媒体分类加速（0.1.6 已适配，失败自动回退纯 Python） |
@@ -108,7 +108,7 @@ python build_exe.py
 | 工具 | 命令 | 目的 |
 |------|------|------|
 | 静态检查 | `ruff check .`（仓库根目录） | 未定义名、未用导入、语法错误（规则集见根目录 `ruff.toml`，仅 F + E9） |
-| 单元测试 | `cd combined && python -m pytest -q` | 全量回归验证（560 个） |
+| 单元测试 | `cd combined && python -m pytest -q` | 全量回归验证（573 个） |
 | 覆盖率门禁 | `cd combined && python -m pytest --cov=. --cov-config=.coveragerc --cov-report=json:coverage.json && python ../scripts/check_coverage.py coverage.json` | 生产代码总覆盖率与关键模块阈值 |
 | 真实 SDK 契约 | `python scripts/smoke_sdk_contract.py` | 校验锁包安装后的关键符号与调用签名 |
 | 前端行为 | `python scripts/check_inline_js.py combined/web/index.html && node scripts/test_frontend.js` | 内联脚本语法与管理面板交互回归 |
@@ -188,6 +188,8 @@ Co-authored-by: <AI Name> <email>
 **注意**：迁移函数必须幂等（先查 `PRAGMA table_info` 再 `ALTER TABLE`），旧库上重复执行不能报错。
 
 约束类变更同样要写迁移，不能只改建表语句：SQLite 无法给已有表追加约束，需用 `CREATE UNIQUE INDEX` 补唯一性（唯一索引即可作为 UPSERT 的 `ON CONFLICT` 目标）。建索引前先清理历史重复行，否则索引创建会失败——参考 `_migration_2_ensure_pickcode_unique`。
+
+数据库版本 3 新增 `empty_cleanup_pending` 表，用于空根残留清理的连续两次确认；`clear_all_files()` 会同步清空该表。
 
 ## 编码规范
 

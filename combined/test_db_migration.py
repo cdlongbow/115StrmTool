@@ -75,8 +75,31 @@ def test_fresh_db_sets_schema_version():
     names = {
         row[1] for row in conn.execute("PRAGMA index_list(files)")
     }
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
     conn.close()
     assert {"idx_files_pan_path", "idx_files_status"} <= names
+    assert "empty_cleanup_pending" in tables
+
+
+def test_empty_cleanup_pending_methods_and_clear_all():
+    from database import Database
+
+    db = Database(_new_path())
+    assert db.mark_empty_cleanup_pending("/media", 1) is True
+    assert db.mark_empty_cleanup_pending("/media", 2) is False
+    assert db.get_empty_cleanup_pending("/media")["first_sync_id"] == 1
+    db.clear_empty_cleanup_pending("/media")
+    assert db.get_empty_cleanup_pending("/media") is None
+    assert db.mark_empty_cleanup_pending("/media", 3) is True
+    db.clear_all_empty_cleanup_pending()
+    assert db.get_empty_cleanup_pending("/media") is None
+    assert db.mark_empty_cleanup_pending("/media", 4) is True
+    db.clear_all_files()
+    assert db.get_empty_cleanup_pending("/media") is None
+    db.conn.close()
 
 
 def test_legacy_db_gets_missing_columns():

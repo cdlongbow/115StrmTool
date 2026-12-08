@@ -62,12 +62,12 @@ Agent 在任务执行过程中发现的条目应遵循以下格式：
   - 所有回复与推理过程使用简体中文
 
 ### 115 SDK 依赖升级约束
-- Date: 2026-10-03（2026-11-23 迁移 0.0.9.7.2；2026-11-25 升级 0.0.9.7.8.3）
-- Context: Agent 在执行上游借鉴分析时发现；2026-11-25 按八巡 DDSRem `d20046b5`+`5eb564d2` 完成 0.0.9.7.8.3 升级
+- Date: 2026-10-03（2026-11-23 迁移 0.0.9.7.2；2026-12-08 升级 0.0.9.8）
+- Context: Agent 在执行上游借鉴分析时发现；2026-12-08 完成 0.0.9.8 升级，Python 3.12/3.14 锁定依赖下真实 SDK、Rust 契约与全量 573 测试通过
 - Category: 环境配置
 - Instructions:
-  - p115client 现钉 `0.0.9.7.8.3`（对照 DDSRem `d20046b5` 升级 + `5eb564d2` 修补 wheel，上游兼容审计确认 3.12/3.14 循环导入已修）；`iterdir` 模块已裁减，`iter_files_with_path` 改为 `iter_files(..., with_path=True)`，涉及 `combined/strm_generator.py` 两处（import + 调用）
-  - 0.0.9.7.8.3 同步要求并已随 wheels 升级：`python-httpfile 0.0.6.3`、`python-http_request 0.1.7.2`、`python-dictattr 0.0.5`；旧版四个 wheel 移入 `combined/wheels/_obsolete/`（.gitignore 已忽略）
+  - p115client 现钉 `0.0.9.8`（官方 PyPI wheel，SHA-256 `23ff0e55e64e49570c779c83609f50d71c5614034eba46d7e739642be60c78f9`）；`iterdir` 模块已裁减，`iter_files_with_path` 改为 `iter_files(..., with_path=True)`，涉及 `combined/strm_generator.py` 两处（import + 调用）
+  - 0.0.9.8 延续 `python-httpfile 0.0.6.3`、`python-http_request 0.1.7.2`、`python-dictattr 0.0.5` 依赖，并新增 aiohttp/magnet2torrent/rich 等传递依赖；旧 p115client wheel 移入 `combined/wheels/_obsolete/`（.gitignore 已忽略），requirements 与两把哈希锁已同步
   - `download_url` 返回的 `P115URL` 携带与直链绑定的 `headers`（UA/Cookie，取决于直链 `f` 参数）；下载必须转发，`strm_generator._download_aux_file` 已修（`_download_headers_of` 提取）
   - p115cipher 放宽至 `>=0.0.6`（0.7.2 要求 `>=0.0.6`，现装 `0.0.6`）；python-concurrenttools 解除 `<0.1.9` 上限，改钉 `>=0.1.9`
   - 新增依赖 `call_sleep==0.0.1`；`combined/wheels/` 已同步替换 p115client/httpfile/http_request/dictattr/p115cipher/python_concurrenttools 轮包（CI per-wheel 安装模式）
@@ -123,11 +123,10 @@ Agent 在任务执行过程中发现的条目应遵循以下格式：
   - 2026-11-25 八巡待用户决策项：A) 是否跟随升级 p115client 0.0.9.7.8.3（含 python_httpfile 0.0.6.3、换 wheels、3.14 回归）；B) 是否修复附属文件下载未转发 `P115URL.headers`；C) 是否引入目录级改名迁移（侧车文件+空目录清理）与孤儿 STRM 标记确认机制
   - 2026-11-25 八巡决策结果：A、B 已落地——p115client 升级 0.0.9.7.8.3 并同步换 4 个轮包（httpfile 0.0.6.3、http_request 0.1.7.2、dictattr 0.0.5，旧版入 `_obsolete/`）；`_download_aux_file` 改为转发 `P115URL.headers`，新增 `test_aux_download_headers.py` 3 用例；3.11 stub 与 3.14 真实 SDK（实际 wheels）均 292 用例全绿、3.14 逐文件 standalone 全绿
   - 2026-11-25 八巡决策结果（C）：C1/C2a 已落地——增量按 pickcode 识别目录级改名，整目录搬移（含字幕/NFO/剧照等侧车）并清理空父目录；目标已存在、目录内仍有未改名文件、一对多或多对一映射时退回逐文件迁移。增量删除改受 `cleanup_deleted_strm` 控制，关闭时只提示不删除。新增 5 用例，3.11 stub 与 3.14 真实 SDK 全量 297 用例全绿；C2b（失效标记+面板确认）仍暂缓
-  - 2026-11-25 决策（2026-12-08 已解除）：full_strm_sync 0.1.6 已按 10 字段配置与四类结果契约完成适配；Rust 仅分类媒体，Python 负责 STRM 写盘、附属下载、数据库写入与失败回填。UI 开关已恢复且默认关闭，模块缺失或处理失败自动回退纯 Python；8 个 cp314 wheel 已入 `combined/wheels/`，3.11 stub 558 通过/2 跳过，3.14 真实 cp314 全量 560 通过
-，SDK/Rust 契约与 `--rust-smoke` 通过
+  - 2026-11-25 决策（2026-12-08 已解除）：full_strm_sync 0.1.6 已按 10 字段配置与四类结果契约完成适配；Rust 仅分类媒体，Python 负责 STRM 写盘、附属下载、数据库写入与失败回填。UI 开关已恢复且默认关闭，模块缺失或处理失败自动回退纯 Python；8 个 cp314 wheel 已入 `combined/wheels/`，3.11 stub 571 通过/2 跳过，3.12/3.14 真实 cp314 全量 573 通过，SDK/Rust 契约与 `--rust-smoke` 通过
   - 2026-11-25 发版前审查修复：C1 整目录搬迁增加守卫——同轮新增文件写在旧目录、扫描失败根不做整目录搬移（仍逐文件迁移已确认改名）、父子改名目标不一致时放弃父目录整搬；另修正过期 p115client pin 提示、wheels 计数 45→46、README/DEVELOPER_GUIDE 开发安装（逐 wheel 容错）、CHANGELOG 表述。新增 3 用例，全量 301（3.11 stub + 3.14 真实 SDK）全绿；附属文件延后列表的内存观察保留，不阻塞发版
   - 2026-11-27 九巡：DDSRem main 与 feat/p115strmhelper-v3 相对八巡均无新增，基线分别为 `8cc17862` 与 `1098d8d5`；zkmydgth 新增 11 条（最新 `20c8300c`），ConfigBackup v3.5.0/v3.5.1 仅 App 表单与详情布局，TgSignin v1.3.1/v1.3.2 仅详情卡片与 App 表单，均未触及备份凭据边界、签到互斥或调度逻辑，其余为豆瓣/综艺/保种/离线机器人/特效字幕等无关功能面；115-station 与 LitePan 无新增，基线分别为 `d4251d00` 与 `e0e29c0e`；DDSRem Issue 面 #510 为 CloudDrive2 整理改名回滚、#481 为 123 file/list 参数、#505 为八巡已记录的离线下载重试，均不命中本仓库功能面；无可借鉴项与待用户决策项
-  - 2026-12-08 十巡：DDSRem main `8cc17862` 与 V3 `1098d8d5` 均无新提交；DDSRem #511 暴露同 UA 多端播放复用同一缓存地址、无法触发副本，建议待决策是否引入稳定设备会话键并复核副本 5 秒清理窗口；PR #514 的 p115client 0.0.9.8 继续观察。zkmydgth 最新 `dc92d3db`，基线后 13 条均为其他插件更新或 MoviePilot 详情页 Bearer 鉴权加固，P115/115 端点/同步/清理/播放无更新。115-station 最新 `1c55c9fb`，默认分支仅 TG 机器人链接识别；未合并 PR #7 命中空/不完整目录暂缓清理、移动侧车收口、逐条同步日志与播放日志去重，PR #8 与 Issue #6 属挂载/多网盘生态不借鉴。LitePan 最新 `0a5fd497`，基线后 11 条，直接命中快速扫描重复 pickcode/无进展页检测、清理前 STRM 归属复核、大规模清理保护；当前快速扫描缺重复页检测、清理侧未复核 pickcode，列为 P1；两项 P1 已于 2026-12-08 落地：快速扫描拒绝页内/跨页重复 pickcode 与文件 ID、无进展页和缺失 pickcode，残留清理前复核 STRM pickcode 归属。空根二次确认与同 UA 会话识别列为待决策，播放日志去重为可选低优先
+  - 2026-12-08 十巡：DDSRem main `8cc17862` 与 V3 `1098d8d5` 均无新提交；DDSRem #511 暴露同 UA 多端播放复用同一缓存地址、无法触发副本，已于 2026-12-08 落地设备会话键并将副本清理窗口提升到 30 秒；p115client 0.0.9.8 已完成 3.12/3.14 验证并升级。zkmydgth 最新 `dc92d3db`，基线后 13 条均为其他插件更新或 MoviePilot 详情页 Bearer 鉴权加固，P115/115 端点/同步/清理/播放无更新。115-station 最新 `1c55c9fb`，默认分支仅 TG 机器人链接识别；未合并 PR #7 命中空/不完整目录暂缓清理、移动侧车收口、逐条同步日志与播放日志去重，PR #8 与 Issue #6 属挂载/多网盘生态不借鉴。LitePan 最新 `0a5fd497`，基线后 11 条，直接命中快速扫描重复 pickcode/无进展页检测、清理前 STRM 归属复核、大规模清理保护；当前快速扫描缺重复页检测、清理侧未复核 pickcode，列为 P1；两项 P1 已于 2026-12-08 落地：快速扫描拒绝页内/跨页重复 pickcode 与文件 ID、无进展页和缺失 pickcode，残留清理前复核 STRM pickcode 归属。空根二次确认与同 UA 会话识别已于 2026-12-08 落地，播放日志去重为可选低优先
 
 [CI 构建运行时升级到 Python 3.14]
 - Date: 2026-11-03

@@ -94,9 +94,13 @@ def test_ttl_capped_at_default():
     svc = _build_service(int(time.time()) + 86400)
     r1, _ = _request_twice(svc)
     assert r1.status_code == 302
-    ckey = svc._cache_key(PICKCODE, UA)
-    entry = svc._cache._data.get(ckey)
-    assert entry is not None, "长有效期地址应进入缓存"
+    entries = [
+        entry
+        for key, entry in svc._cache._data.items()
+        if key.startswith(PICKCODE + ":")
+    ]
+    assert len(entries) == 1, "长有效期地址应进入缓存"
+    entry = entries[0]
     _, expiry = entry
     remaining = expiry - time.monotonic()
 

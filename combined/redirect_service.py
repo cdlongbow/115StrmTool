@@ -16,7 +16,7 @@ from utils import AsyncKeyLock, AsyncTtlCache, describe_media_url, media_diag_en
 
 CACHE_TTL_DEFAULT = 90
 DOWNLOAD_API_PATH = "/api/v1/plugin/P115StrmHelper/redirect_url"
-COPY_CLEANUP_DELAY = 5.0
+COPY_CLEANUP_DELAY = 30.0
 COPY_DIR_DEFAULT = "/多端播放"
 
 
@@ -34,7 +34,7 @@ class RedirectService:
         self._same_playback_dir_override = same_playback_dir
         self._copy_dir_pids: Dict[str, int] = {}
         self._pending_cleanup: Set[str] = set()
-        self._inflight_uas: Dict[str, Dict[str, int]] = {}
+        self._inflight_sessions: Dict[str, Dict[str, int]] = {}
 
     def _get_same_playback(self) -> Tuple[bool, str]:
         """
@@ -144,8 +144,26 @@ class RedirectService:
     def _ua_hash(user_agent: str) -> str:
         return sha256(user_agent.encode("utf-8")).hexdigest()[:16]
 
-    def _cache_key(self, pickcode: str, ua: str) -> str:
-        return f"{pickcode}:{self._ua_hash(ua)}"
+    def _cache_key(self, pickcode: str, session_key: str) -> str:
+        return f"{pickcode}:{session_key}"
+
+    def _session_key(self, request: Request, user_agent: str) -> str:
+        """
+        构造设备会话与 UA 组合的稳定缓存键
+
+        :param request (Request): 当前跳转请求
+        :param user_agent (str): 请求 UA
+
+        :return str: 会话摘要
+        """
+        session_id = (
+            request.headers.get("x-strm-session-id")
+            or request.headers.get("x-emby-device-id")
+            or request.headers.get("x-device-id")
+            or self._real_client_ip(request)
+            or "unknown"
+        )
+        return self._ua_hash(f"{session_id.strip()}\n{user_agent}")
 
     @staticmethod
     def _real_client_ip(request: Request) -> str:
@@ -173,24 +191,29 @@ class RedirectService:
                 content={"code": -1, "msg": "Missing or invalid pickcode", "data": None},
             )
 
-        ua_key = self._ua_hash(user_agent)
-        inflight = self._inflight_uas.setdefault(pickcode, {})
-        concurrent_other_ua = any(
-            key != ua_key and count > 0 for key, count in inflight.items()
+        session_key = self._session_key(request, user_agent)
+        inflight = self._inflight_sessions.setdefault(pickcode, {})
+        concurrent_other_session = any(
+            key != session_key and count > 0 for key, count in inflight.items()
         )
-        inflight[ua_key] = inflight.get(ua_key, 0) + 1
+        inflight[session_key] = inflight.get(session_key, 0) + 1
         try:
             return await self._do_redirect_registered(
-                pickcode, request, client_ip, user_agent, concurrent_other_ua
+                pickcode,
+                request,
+                client_ip,
+                user_agent,
+                session_key,
+                concurrent_other_session,
             )
         finally:
-            remaining = inflight.get(ua_key, 0) - 1
+            remaining = inflight.get(session_key, 0) - 1
             if remaining > 0:
-                inflight[ua_key] = remaining
+                inflight[session_key] = remaining
             else:
-                inflight.pop(ua_key, None)
+                inflight.pop(session_key, None)
             if not inflight:
-                self._inflight_uas.pop(pickcode, None)
+                self._inflight_sessions.pop(pickcode, None)
 
     async def _do_redirect_registered(
         self,
@@ -198,9 +221,10 @@ class RedirectService:
         request: Request,
         client_ip: str,
         user_agent: str,
-        concurrent_other_ua: bool,
+        session_key: str,
+        concurrent_other_session: bool,
     ) -> Response:
-        ckey = self._cache_key(pickcode, user_agent)
+        ckey = self._cache_key(pickcode, session_key)
         # 流代理换链/续传带 refresh=1：直链过期时不能继续复用缓存里的旧地址
         force_refresh = request.query_params.get("refresh") in ("1", "true", "yes")
         if force_refresh:
@@ -227,8 +251,8 @@ class RedirectService:
             same_playback, copy_dir = self._get_same_playback()
             if same_playback:
                 async with self._cache.lock:
-                    other_ua = self._cache.count_prefix(f"{pickcode}:")
-                if concurrent_other_ua or other_ua > 0:
+                    other_sessions = self._cache.count_prefix(f"{pickcode}:")
+                if concurrent_other_session or other_sessions > 0:
                     copied = await self._create_copy(pickcode, copy_dir)
                     if copied:
                         post_pickcode = copied

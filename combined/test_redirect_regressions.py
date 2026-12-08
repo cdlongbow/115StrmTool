@@ -100,7 +100,7 @@ def test_cold_start_different_ua_detects_inflight_and_copies():
         for call in service._client.get_download_url_with_ua.call_args_list
     ]
     assert fetched_pickcodes == [PICKCODE, COPY_PC]
-    assert service._inflight_uas == {}
+    assert service._inflight_sessions == {}
 
 
 def test_cold_start_same_ua_keeps_singleflight():
@@ -132,7 +132,7 @@ def test_cold_start_same_ua_keeps_singleflight():
                 )
             )
             await asyncio.sleep(0.05)
-            assert service._inflight_uas[PICKCODE][service._ua_hash(UA_FIRST)] == 2
+            assert sum(service._inflight_sessions[PICKCODE].values()) == 2
             release.set()
             return await asyncio.gather(first, second)
 
@@ -140,4 +140,4 @@ def test_cold_start_same_ua_keeps_singleflight():
     assert [response.status_code for response in responses] == [302, 302]
     service._client.copy_pickcode.assert_not_called()
     assert service._client.get_download_url_with_ua.call_count == 1
-    assert service._inflight_uas == {}
+    assert service._inflight_sessions == {}

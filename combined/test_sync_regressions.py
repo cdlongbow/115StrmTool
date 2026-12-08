@@ -77,6 +77,10 @@ def _write_strm(path, pickcode):
     )
 
 
+def _mark_empty_confirmed(db, root="/media"):
+    assert db.mark_empty_cleanup_pending(root, 0) is True
+
+
 def _fake_iter(items):
     def _iter(*args, **kwargs):
         yield from items
@@ -292,7 +296,9 @@ def test_incremental_target_conflict_keeps_old_record(
     assert record["local_strm_path"] == str(old_path)
 
 
-def test_full_sync_empty_root_cleans_residual(sg_module, gen, db, tmp_path, monkeypatch):
+def test_full_sync_empty_root_requires_two_confirmations(
+    sg_module, gen, db, tmp_path, monkeypatch
+):
     _reset_db(db)
     gen._cleanup_deleted = True
     old_path = tmp_path / "old.strm"
@@ -301,12 +307,104 @@ def test_full_sync_empty_root_cleans_residual(sg_module, gen, db, tmp_path, monk
         _record("pc1", "old.mp4", "/media/old.mp4", old_path)
     ])
     monkeypatch.setattr(sg_module, "_iter_files_115", _fake_iter([]))
+    mappings = [{"from": "/media", "to": str(tmp_path)}]
+
+    first = gen.full_sync(mappings)
+
+    assert first["deleted"] == 0
+    assert old_path.exists()
+    assert db.get_file_by_pickcode("pc1") is not None
+    assert db.get_empty_cleanup_pending("/media") is not None
+    assert any("待二次确认" in note for note in gen._sync_notes)
+
+    second = gen.full_sync(mappings)
+
+    assert second["deleted"] == 1
+    assert not old_path.exists()
+    assert db.get_file_by_pickcode("pc1") is None
+    assert db.get_empty_cleanup_pending("/media") is None
+
+
+@pytest.mark.parametrize("sync_type", ["full", "incremental"])
+def test_nonempty_root_clears_empty_pending(
+    sg_module, gen, db, tmp_path, monkeypatch, sync_type
+):
+    _reset_db(db)
+    gen._cleanup_deleted = True
+    old_path = tmp_path / "old.strm"
+    _write_strm(old_path, "pc1")
+    db.batch_add_files([
+        _record("pc1", "old.mp4", "/media/old.mp4", old_path)
+    ])
+    _mark_empty_confirmed(db)
+    monkeypatch.setattr(
+        sg_module,
+        "_iter_files_115",
+        _fake_iter([_attr("old.mp4", "pc1", "/media/old.mp4", "sha1")]),
+    )
+    mappings = [{"from": "/media", "to": str(tmp_path)}]
+
+    if sync_type == "full":
+        gen.full_sync(mappings)
+    else:
+        gen.incremental_sync(mappings)
+
+    assert old_path.exists()
+    assert db.get_empty_cleanup_pending("/media") is None
+
+
+@pytest.mark.parametrize("sync_type", ["full", "incremental"])
+def test_failed_root_clears_empty_pending(
+    sg_module, gen, db, tmp_path, monkeypatch, sync_type
+):
+    _reset_db(db)
+    gen._cleanup_deleted = True
+    old_path = tmp_path / "old.strm"
+    _write_strm(old_path, "pc1")
+    db.batch_add_files([
+        _record("pc1", "old.mp4", "/media/old.mp4", old_path)
+    ])
+    _mark_empty_confirmed(db)
+
+    def fail_scan(*args, **kwargs):
+        raise RuntimeError("scan failed")
+
+    monkeypatch.setattr(sg_module, "_iter_files_115", fail_scan)
+    mappings = [{"from": "/media", "to": str(tmp_path)}]
+
+    if sync_type == "full":
+        result = gen.full_sync(mappings)
+    else:
+        result = gen.incremental_sync(mappings)
+
+    assert result["failed"] == 1
+    assert result["deleted"] == 0
+    assert old_path.exists()
+    assert db.get_empty_cleanup_pending("/media") is None
+
+
+def test_cancel_clears_empty_pending(sg_module, gen, db, tmp_path, monkeypatch):
+    _reset_db(db)
+    gen._cleanup_deleted = True
+    old_path = tmp_path / "old.strm"
+    _write_strm(old_path, "pc1")
+    db.batch_add_files([
+        _record("pc1", "old.mp4", "/media/old.mp4", old_path)
+    ])
+    _mark_empty_confirmed(db)
+
+    def cancel_scan(*args, **kwargs):
+        gen.cancel()
+        return
+        yield
+
+    monkeypatch.setattr(sg_module, "_iter_files_115", cancel_scan)
 
     result = gen.full_sync([{"from": "/media", "to": str(tmp_path)}])
 
-    assert result["deleted"] == 1
-    assert not old_path.exists()
-    assert db.get_file_by_pickcode("pc1") is None
+    assert result["cancelled"] is True
+    assert old_path.exists()
+    assert db.get_empty_cleanup_pending("/media") is None
 
 
 def test_incremental_unlink_failure_keeps_active(
@@ -319,6 +417,7 @@ def test_incremental_unlink_failure_keeps_active(
     db.batch_add_files([
         _record("pc1", "old.mp4", "/media/old.mp4", old_path)
     ])
+    _mark_empty_confirmed(db)
     monkeypatch.setattr(sg_module, "_iter_files_115", _fake_iter([]))
     original_unlink = Path.unlink
 
@@ -367,6 +466,7 @@ def test_cleanup_removes_strict_sidecars_and_preserves_shared(
     db.batch_add_files([
         _record("pc1", "movie.mkv", "/media/movie.mkv", old_path)
     ])
+    _mark_empty_confirmed(db)
     monkeypatch.setattr(sg_module, "_iter_files_115", _fake_iter([]))
     mappings = [{"from": "/media", "to": str(tmp_path)}]
 
@@ -397,6 +497,7 @@ def test_cleanup_disabled_preserves_strm_and_sidecars(
     db.batch_add_files([
         _record("pc1", "movie.mkv", "/media/movie.mkv", old_path)
     ])
+    _mark_empty_confirmed(db)
     monkeypatch.setattr(sg_module, "_iter_files_115", _fake_iter([]))
     mappings = [{"from": "/media", "to": str(tmp_path)}]
 
@@ -409,6 +510,7 @@ def test_cleanup_disabled_preserves_strm_and_sidecars(
     assert old_path.exists()
     assert sidecar_path.exists()
     assert db.get_file_by_pickcode("pc1") is not None
+    assert db.get_empty_cleanup_pending("/media") is None
 
 
 @pytest.mark.parametrize("sync_type", ["full", "incremental"])
@@ -431,6 +533,7 @@ def test_cleanup_preserves_strm_with_mismatched_pickcode(
     db.batch_add_files([
         _record("pc1", "movie.mkv", "/media/movie.mkv", old_path)
     ])
+    _mark_empty_confirmed(db)
     monkeypatch.setattr(sg_module, "_iter_files_115", _fake_iter([]))
     mappings = [{"from": "/media", "to": str(tmp_path)}]
 
@@ -458,6 +561,7 @@ def test_cleanup_missing_strm_still_removes_sidecars(
     db.batch_add_files([
         _record("pc1", "movie.mkv", "/media/movie.mkv", old_path)
     ])
+    _mark_empty_confirmed(db)
     monkeypatch.setattr(sg_module, "_iter_files_115", _fake_iter([]))
 
     result = gen.incremental_sync([{"from": "/media", "to": str(tmp_path)}])
@@ -480,6 +584,7 @@ def test_sidecar_unlink_failure_keeps_media_record_active(
     db.batch_add_files([
         _record("pc1", "movie.mkv", "/media/movie.mkv", old_path)
     ])
+    _mark_empty_confirmed(db)
     monkeypatch.setattr(sg_module, "_iter_files_115", _fake_iter([]))
     original_unlink = Path.unlink
 
@@ -511,6 +616,7 @@ def test_incremental_restores_strm_after_sidecar_failure(
     db.batch_add_files([
         _record("pc1", "movie.mkv", "/media/movie.mkv", old_path)
     ])
+    _mark_empty_confirmed(db)
     original_unlink = Path.unlink
 
     def fail_sidecar_unlink(path, *args, **kwargs):

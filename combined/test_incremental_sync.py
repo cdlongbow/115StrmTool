@@ -224,10 +224,18 @@ class TestIncrementalSync:
         }])
         import strm_generator as sg
         sg._iter_files_115 = _build_fake_iter_files([])
-        r = gen.incremental_sync([{"from": "/test", "to": str(tmp_dir)}])
-        assert r["deleted"] == 1, f"r={r}"
+        mappings = [{"from": "/test", "to": str(tmp_dir)}]
+
+        first = gen.incremental_sync(mappings)
+        assert first["deleted"] == 0, f"r={first}"
+        assert sp.exists()
+        assert db.get_empty_cleanup_pending("/test") is not None
+
+        second = gen.incremental_sync(mappings)
+        assert second["deleted"] == 1, f"r={second}"
         assert not sp.exists()
         assert db.get_file_by_pickcode("dead001") is None
+        assert db.get_empty_cleanup_pending("/test") is None
 
     def test_deleted_requires_cleanup_flag(self, gen, db):
         """未开启残留清理时增量只提示不删除"""

@@ -738,6 +738,24 @@ def _is_private_source(request: Request) -> bool:
         return False
 
 
+def _playback_session_id(request: Request) -> str:
+    """
+    生成流代理请求的稳定设备会话摘要
+
+    :param request (Request): 当前播放请求
+
+    :return str: 设备会话摘要
+    """
+    session_id = (
+        request.headers.get("x-strm-session-id")
+        or request.headers.get("x-emby-device-id")
+        or request.headers.get("x-device-id")
+        or _real_client_ip(request)
+        or "unknown"
+    )
+    return sha256(session_id.strip().encode("utf-8")).hexdigest()
+
+
 def _playback_user_key(request: Request, item_id: str) -> tuple[str, str, str]:
     """
     构造用于关联 PlaybackInfo → Stream 的复合 key
@@ -1216,6 +1234,7 @@ def create_app(
             # 使用 follow_redirects=False 避免实际请求 CDN
             client_no_follow = request.app.state.http_client_no_follow
             fwd_headers = _build_media_upstream_headers(request)
+            fwd_headers["X-STRM-Session-Id"] = _playback_session_id(request)
             # 换链/续传场景强制重新签发：否则 302 服务仍返回缓存里的旧地址，
             # 表现为连续 403「换新链」却始终换不到新链
             resolve_url = (

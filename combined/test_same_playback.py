@@ -73,6 +73,30 @@ def _request_seq(svc, user_agents, settle=0.0):
     return asyncio.run(_run())
 
 
+def _request_header_seq(svc, headers_list):
+    async def _run():
+        with patch("redirect_service.COPY_CLEANUP_DELAY", 0.01):
+            transport = httpx.ASGITransport(app=svc.create_app())
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test",
+            ) as client:
+                return [
+                    await client.get(
+                        API_PATH,
+                        params={"pickcode": PICKCODE},
+                        headers=headers,
+                    )
+                    for headers in headers_list
+                ]
+
+    return asyncio.run(_run())
+
+
+def test_copy_cleanup_delay_at_least_thirty_seconds():
+    from redirect_service import COPY_CLEANUP_DELAY
+    assert COPY_CLEANUP_DELAY >= 30.0
+
+
 def test_first_ua_no_copy():
     svc = _build_service(True)
     r1 = _request_seq(svc, [UA_FIRST])[0]
@@ -89,6 +113,32 @@ def test_second_ua_uses_copy_and_cleans_up():
     assert fetch_pc == COPY_PC, "第二个 UA 应以副本 pickcode 请求下载地址"
     cleanup_pcs = [c.args[0] for c in svc._client.delete_file.call_args_list]
     assert COPY_PC in cleanup_pcs, "副本应在取址后被调度删除"
+
+
+def test_same_ua_different_device_uses_copy():
+    svc = _build_service(True)
+    responses = _request_header_seq(svc, [
+        {"user-agent": UA_FIRST, "x-emby-device-id": "device-a"},
+        {"user-agent": UA_FIRST, "x-emby-device-id": "device-b"},
+    ])
+    assert [response.status_code for response in responses] == [302, 302]
+    svc._client.copy_pickcode.assert_called_once()
+    fetched = [
+        call.args[0]
+        for call in svc._client.get_download_url_with_ua.call_args_list
+    ]
+    assert fetched == [PICKCODE, COPY_PC]
+
+
+def test_same_ua_same_device_reuses_cache():
+    svc = _build_service(True)
+    responses = _request_header_seq(svc, [
+        {"user-agent": UA_FIRST, "x-emby-device-id": "device-a"},
+        {"user-agent": UA_FIRST, "x-emby-device-id": "device-a"},
+    ])
+    assert [response.status_code for response in responses] == [302, 302]
+    svc._client.copy_pickcode.assert_not_called()
+    assert svc._client.get_download_url_with_ua.call_count == 1
 
 
 def test_copy_failure_falls_back_to_original():

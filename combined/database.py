@@ -6,7 +6,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from _paths import DB_PATH
 from logger import logger
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 
 _BASE_SCHEMA = """
     CREATE TABLE IF NOT EXISTS files (
@@ -35,6 +35,12 @@ _BASE_SCHEMA = """
         failed_files INTEGER DEFAULT 0,
         status TEXT DEFAULT 'running',
         error_message TEXT DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS empty_cleanup_pending (
+        root_path TEXT PRIMARY KEY,
+        first_sync_id INTEGER NOT NULL,
+        first_seen_at TEXT DEFAULT (datetime('now','localtime'))
     );
 """
 
@@ -111,9 +117,25 @@ def _migration_2_ensure_pickcode_unique(conn: sqlite3.Connection):
     logger.info("数据库迁移: 为 files.pickcode 补充唯一索引")
 
 
+def _migration_3_ensure_empty_cleanup_pending(conn: sqlite3.Connection):
+    """
+    创建空根残留清理待确认表
+
+    :param conn (Connection): SQLite 连接
+    """
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS empty_cleanup_pending (
+               root_path TEXT PRIMARY KEY,
+               first_sync_id INTEGER NOT NULL,
+               first_seen_at TEXT DEFAULT (datetime('now','localtime'))
+           )"""
+    )
+
+
 _MIGRATIONS: List[Tuple[int, Callable[[sqlite3.Connection], None]]] = [
     (1, _migration_1_ensure_file_columns),
     (2, _migration_2_ensure_pickcode_unique),
+    (3, _migration_3_ensure_empty_cleanup_pending),
 ]
 
 
@@ -250,7 +272,63 @@ class Database:
         self.conn.execute("DELETE FROM sync_history")
         self.conn.commit()
 
+    def mark_empty_cleanup_pending(self, root_path: str, sync_id: int) -> bool:
+        """
+        记录空根待确认，返回本轮是否为首次空扫描
+
+        :param root_path (str): 网盘同步根路径
+        :param sync_id (int): 当前同步历史 ID
+
+        :return bool: 首次记录返回 True，已存在返回 False
+        """
+        row = self.conn.execute(
+            "SELECT 1 FROM empty_cleanup_pending WHERE root_path=?",
+            (root_path,),
+        ).fetchone()
+        if row is not None:
+            return False
+        self.conn.execute(
+            "INSERT INTO empty_cleanup_pending (root_path, first_sync_id) VALUES (?, ?)",
+            (root_path, sync_id),
+        )
+        self.conn.commit()
+        return True
+
+    def get_empty_cleanup_pending(self, root_path: str) -> Optional[Dict]:
+        """
+        查询空根待确认状态
+
+        :param root_path (str): 网盘同步根路径
+
+        :return Dict: 待确认记录，不存在时返回 None
+        """
+        row = self.conn.execute(
+            "SELECT * FROM empty_cleanup_pending WHERE root_path=?",
+            (root_path,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def clear_empty_cleanup_pending(self, root_path: str) -> None:
+        """
+        清除指定空根的待确认状态
+
+        :param root_path (str): 网盘同步根路径
+        """
+        self.conn.execute(
+            "DELETE FROM empty_cleanup_pending WHERE root_path=?",
+            (root_path,),
+        )
+        self.conn.commit()
+
+    def clear_all_empty_cleanup_pending(self) -> None:
+        """
+        清除全部空根待确认状态
+        """
+        self.conn.execute("DELETE FROM empty_cleanup_pending")
+        self.conn.commit()
+
     def clear_all_files(self):
+        self.conn.execute("DELETE FROM empty_cleanup_pending")
         self.conn.execute("DELETE FROM files")
         self.conn.commit()
         self.conn.execute("VACUUM")

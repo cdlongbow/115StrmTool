@@ -300,7 +300,7 @@ function stopPolling(h) {
       <input type="checkbox" id="p115_same_playback" style="width:auto">
       <label for="p115_same_playback" style="margin:0">多端播放</label>
       <input type="text" id="p115_same_playback_dir" placeholder="/多端播放" style="flex:1;min-width:160px">
-      <div class="hint" style="width:100%">同一文件被多台设备同时播放时，115 会限制并发下载并导致取地址失败。开启后，检测到并发播放会自动把文件复制到指定网盘目录，用副本换取独立播放地址，结束后延迟删除副本。</div>
+      <div class="hint" style="width:100%">同一文件被多台设备同时播放时，115 会限制并发下载并导致取地址失败。开启后按设备会话识别并发，同 UA 的不同设备也会创建副本；副本换取独立播放地址后至少保留 30 秒再清理。</div>
     </div>
     <div class="form-group">
       <label>STRM URL 前缀</label>
