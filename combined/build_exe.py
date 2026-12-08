@@ -1,9 +1,14 @@
 import subprocess
 import sys
+from importlib.util import find_spec
 from pathlib import Path
 
 
 def main():
+    p115client_spec = find_spec("p115client")
+    if p115client_spec is None or not p115client_spec.submodule_search_locations:
+        raise RuntimeError("p115client package is unavailable")
+    p115client_dir = Path(next(iter(p115client_spec.submodule_search_locations)))
     hidden = [
         "admin_api",
         "api_routes",
@@ -48,6 +53,7 @@ def main():
         "--collect-all", "uvicorn",
         "--collect-all", "full_strm_sync",
         "--collect-submodules", "p115client",
+        "--add-data", f"{p115client_dir}:p115client",
         "--copy-metadata", "p115client",
         "--copy-metadata", "full_strm_sync",
         "--noconsole",

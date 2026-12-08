@@ -114,6 +114,9 @@ def _check_cli_smoke(
     :return None:
     """
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
     with TemporaryDirectory(prefix="strm-cli-smoke-") as temp_dir:
         stdout_path = Path(temp_dir) / "stdout.txt"
         stderr_path = Path(temp_dir) / "stderr.txt"
@@ -125,6 +128,7 @@ def _check_cli_smoke(
                 cwd=str(exe_path.parent),
                 stdout=stdout_file,
                 stderr=stderr_file,
+                env=env,
                 creationflags=creationflags,
             )
             try:
@@ -204,6 +208,7 @@ def smoke_frozen_exe(exe_path: Path, data_dir: Path, version: str, timeout: floa
 
     :return None:
     """
+    exe_path = exe_path.resolve()
     _check_sdk_smoke(exe_path)
     _check_rust_smoke(exe_path)
     data_dir.mkdir(parents=True, exist_ok=True)

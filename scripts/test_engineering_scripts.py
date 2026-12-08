@@ -458,6 +458,7 @@ def test_frozen_sdk_smoke_uses_sdk_flag_and_timeout(tmp_path, monkeypatch) -> No
 
     def fake_popen(command, **kwargs):
         observed["command"] = command
+        observed["env"] = kwargs["env"]
         kwargs["stdout"].write("SDK smoke OK")
         kwargs["stdout"].flush()
         return FakeProcess()
@@ -469,6 +470,8 @@ def test_frozen_sdk_smoke_uses_sdk_flag_and_timeout(tmp_path, monkeypatch) -> No
 
     assert observed["command"] == [str(exe), "--sdk-smoke"]
     assert observed["timeout"] == 120.0
+    assert observed["env"]["PYTHONIOENCODING"] == "utf-8"
+    assert observed["env"]["PYTHONUTF8"] == "1"
 
 
 def test_frozen_sdk_smoke_failure_is_fatal(tmp_path, monkeypatch) -> None:
@@ -606,6 +609,8 @@ def test_build_includes_sdk_smoke_imports_and_metadata() -> None:
 
     assert '"aiohttp"' in build
     assert '"magnet2torrent"' in build
+    assert '"--collect-submodules", "p115client"' in build
+    assert '"--add-data", f"{p115client_dir}:p115client"' in build
     assert '"--copy-metadata", "p115client"' in build
     assert '"--copy-metadata", "full_strm_sync"' in build
 
