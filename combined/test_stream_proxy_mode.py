@@ -50,6 +50,7 @@ class FakeUpstream:
         self.last_range = None
         self.ranges = []
         self.last_headers = None
+        self.entry_headers = None
         self.passthrough_emby = passthrough_emby
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -58,6 +59,7 @@ class FakeUpstream:
             return httpx.Response(200, content=b"EMBY")
         if url.startswith(ENTRY_URL) and request.method == "HEAD":
             self.head_count += 1
+            self.entry_headers = dict(request.headers.multi_items())
             return httpx.Response(
                 302, headers={"location": f"{CDN_PREFIX}f{self.head_count}"}
             )
@@ -148,6 +150,15 @@ class TestStreamProxyForwarding:
         for banned in ("etag", "last-modified", "content-disposition",
                        "cache-control", "set-cookie", "expires"):
             assert banned not in lowered
+
+    def test_client_ip_header_only_sent_to_redirect(self):
+        resp, upstream = _proxy_request()
+        assert resp.status_code == 206
+        entry_headers = {k.lower(): v for k, v in upstream.entry_headers.items()}
+        cdn_headers = {k.lower(): v for k, v in upstream.last_headers.items()}
+        assert entry_headers["x-strm-client-ip"] == "192.168.1.50"
+        assert "x-strm-client-ip" not in cdn_headers
+        assert "x-strm-session-id" not in cdn_headers
 
     def test_get_without_range_forwards_full_stream(self):
         script = [(200, {

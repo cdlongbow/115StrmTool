@@ -108,7 +108,7 @@ python build_exe.py
 | 工具 | 命令 | 目的 |
 |------|------|------|
 | 静态检查 | `ruff check .`（仓库根目录） | 未定义名、未用导入、语法错误（规则集见根目录 `ruff.toml`，仅 F + E9） |
-| 单元测试 | `cd combined && python -m pytest -q` | 全量回归验证（573 个） |
+| 单元测试 | `cd combined && python -m pytest -q` | 全量回归验证（584 个） |
 | 覆盖率门禁 | `cd combined && python -m pytest --cov=. --cov-config=.coveragerc --cov-report=json:coverage.json && python ../scripts/check_coverage.py coverage.json` | 生产代码总覆盖率与关键模块阈值 |
 | 真实 SDK 契约 | `python scripts/smoke_sdk_contract.py` | 校验锁包安装后的关键符号与调用签名 |
 | 前端行为 | `python scripts/check_inline_js.py combined/web/index.html && node scripts/test_frontend.js` | 内联脚本语法与管理面板交互回归 |

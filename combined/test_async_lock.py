@@ -3,7 +3,7 @@
 """
 import asyncio
 
-from utils import AsyncKeyLock, AsyncTtlCache
+from utils import AsyncKeyLock, AsyncTtlCache, PlaybackLogDeduper
 
 
 def test_key_lock_serializes_same_key():
@@ -61,6 +61,74 @@ def test_key_lock_cleanup_empty():
         return len(lock._locks)
 
     assert asyncio.run(_run()) == 0, "无使用者后锁应被清理"
+
+
+def test_playback_log_deduper_window(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr("utils.monotonic", lambda: clock[0])
+    deduper = PlaybackLogDeduper(ttl=30.0)
+
+    async def _run():
+        assert await deduper.allow("key") is True
+        assert await deduper.allow("key") is False
+        clock[0] = 29.999
+        assert await deduper.allow("key") is False
+        clock[0] = 30.0
+        assert await deduper.allow("key") is True
+
+    asyncio.run(_run())
+
+
+def test_playback_log_deduper_fixed_window(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr("utils.monotonic", lambda: clock[0])
+    deduper = PlaybackLogDeduper(ttl=30.0)
+
+    async def _run():
+        assert await deduper.allow("key") is True
+        for now in (5, 10, 15, 20, 25):
+            clock[0] = now
+            assert await deduper.allow("key") is False
+        clock[0] = 30.0
+        assert await deduper.allow("key") is True
+
+    asyncio.run(_run())
+
+
+def test_playback_log_deduper_key_isolation():
+    deduper = PlaybackLogDeduper()
+
+    async def _run():
+        assert await deduper.allow("a") is True
+        assert await deduper.allow("b") is True
+        assert await deduper.allow("a") is False
+
+    asyncio.run(_run())
+
+
+def test_playback_log_deduper_concurrent_single_output():
+    deduper = PlaybackLogDeduper()
+
+    async def _run():
+        results = await asyncio.gather(*(deduper.allow("key") for _ in range(100)))
+        return results
+
+    assert sum(asyncio.run(_run())) == 1
+
+
+def test_playback_log_deduper_lru_and_clear():
+    deduper = PlaybackLogDeduper(max_size=2)
+
+    async def _run():
+        assert await deduper.allow("a") is True
+        assert await deduper.allow("b") is True
+        assert await deduper.allow("a") is False
+        assert await deduper.allow("c") is True
+        assert await deduper.allow("b") is True
+        deduper.clear()
+        assert await deduper.allow("a") is True
+
+    asyncio.run(_run())
 
 
 def test_cache_put_per_entry_ttl():

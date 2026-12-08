@@ -1,4 +1,5 @@
 from hashlib import sha256
+from ipaddress import ip_address
 from json import dumps as json_dumps
 from time import time
 from typing import Dict, Optional, Set, Tuple
@@ -12,7 +13,13 @@ from fastapi.responses import JSONResponse, Response
 from config_manager import config_manager
 from logger import logger
 from p115_client_wrapper import P115ClientWrapper
-from utils import AsyncKeyLock, AsyncTtlCache, describe_media_url, media_diag_enabled
+from utils import (
+    AsyncKeyLock,
+    AsyncTtlCache,
+    PlaybackLogDeduper,
+    describe_media_url,
+    media_diag_enabled,
+)
 
 CACHE_TTL_DEFAULT = 90
 DOWNLOAD_API_PATH = "/api/v1/plugin/P115StrmHelper/redirect_url"
@@ -35,6 +42,7 @@ class RedirectService:
         self._copy_dir_pids: Dict[str, int] = {}
         self._pending_cleanup: Set[str] = set()
         self._inflight_sessions: Dict[str, Dict[str, int]] = {}
+        self._playback_log_deduper = PlaybackLogDeduper()
 
     def _get_same_playback(self) -> Tuple[bool, str]:
         """
@@ -115,6 +123,12 @@ class RedirectService:
             refs.discard(pickcode)
             logger.warning("【302跳转服务】无法调度副本清理: %s", pickcode)
 
+    def close(self) -> None:
+        """
+        释放跳转服务播放日志去重状态
+        """
+        self._playback_log_deduper.clear()
+
     def create_app(self) -> FastAPI:
         app = FastAPI(title="115 STRM 302 跳转服务")
 
@@ -165,15 +179,39 @@ class RedirectService:
         )
         return self._ua_hash(f"{session_id.strip()}\n{user_agent}")
 
+    async def _playback_log_allowed(
+        self, event: str, pickcode: str, client_ip: str
+    ) -> bool:
+        """
+        判断播放日志是否应在当前 30 秒窗口输出
+
+        :param event (str): 播放事件类型
+        :param pickcode (str): 媒体 pickcode
+        :param client_ip (str): 客户端 IP
+
+        :return bool: 当前窗口首次出现返回 True
+        """
+        return await self._playback_log_deduper.allow(
+            f"redirect:{event}:{pickcode}:{client_ip}"
+        )
+
     @staticmethod
     def _real_client_ip(request: Request) -> str:
+        peer = request.client.host if request.client else ""
+        internal_ip = request.headers.get("x-strm-client-ip")
+        if internal_ip:
+            try:
+                if ip_address(peer).is_loopback:
+                    return internal_ip.strip()
+            except ValueError:
+                pass
         xff = request.headers.get("x-forwarded-for")
         if xff:
             return xff.split(",", 1)[0].strip()
         xri = request.headers.get("x-real-ip")
         if xri:
             return xri.strip()
-        return request.client.host if request.client else ""
+        return peer
 
     @staticmethod
     def _extract_file_name(url: str) -> str:
@@ -182,7 +220,8 @@ class RedirectService:
     async def _do_redirect(self, pickcode: str, request: Request) -> Response:
         client_ip = self._real_client_ip(request)
         user_agent = (request.headers.get("user-agent") or "")[:256]
-        logger.debug("【302跳转服务】UA: %s", user_agent[:64])
+        if await self._playback_log_allowed("request_ua", pickcode, client_ip):
+            logger.debug("【302跳转服务】UA: %s", user_agent[:64])
 
         if not pickcode or len(pickcode) != 17 or not pickcode.isalnum():
             logger.debug("【302跳转服务】无效 pickcode: %s", pickcode)
@@ -227,7 +266,9 @@ class RedirectService:
         ckey = self._cache_key(pickcode, session_key)
         # 流代理换链/续传带 refresh=1：直链过期时不能继续复用缓存里的旧地址
         force_refresh = request.query_params.get("refresh") in ("1", "true", "yes")
-        if force_refresh:
+        if force_refresh and await self._playback_log_allowed(
+            "force_refresh", pickcode, client_ip
+        ):
             logger.debug("【302跳转服务】强制刷新直链: pickcode=%s", pickcode)
         # 缓存击穿防护：同一 pickcode+UA 并发回源只执行一次，
         # 其余请求在锁内二次检查缓存后直接复用结果
@@ -236,15 +277,21 @@ class RedirectService:
                 cached = None if force_refresh else self._cache.get(ckey)
             if cached:
                 cached_url, cached_fname = cached
-                logger.debug(
-                    "【302跳转服务】缓存命中: pickcode=%s file_name=%s ip=%s",
-                    pickcode, cached_fname, client_ip,
-                )
-                if media_diag_enabled():
-                    logger.info(
-                        "【302跳转服务】签发诊断: 缓存命中 pickcode=%s url=%s ua=%s",
-                        pickcode, describe_media_url(cached_url), user_agent[:60],
+                if await self._playback_log_allowed(
+                    "cache_hit_debug", pickcode, client_ip
+                ):
+                    logger.debug(
+                        "【302跳转服务】缓存命中: pickcode=%s file_name=%s ip=%s",
+                        pickcode, cached_fname, client_ip,
                     )
+                if media_diag_enabled():
+                    if await self._playback_log_allowed(
+                        "cache_hit_diag", pickcode, client_ip
+                    ):
+                        logger.info(
+                            "【302跳转服务】签发诊断: 缓存命中 pickcode=%s url=%s ua=%s",
+                            pickcode, describe_media_url(cached_url), user_agent[:60],
+                        )
                 return self._build_302(cached_url, pickcode, cached_fname)
 
             post_pickcode = pickcode
@@ -303,16 +350,22 @@ class RedirectService:
                     "pickcode=%s expires_in=%ss",
                     pickcode, remaining,
                 )
-            logger.debug(
-                "【302跳转服务】获取 115 下载地址成功: pickcode=%s file_name=%s ttl=%ss ip=%s",
-                pickcode, file_name, ttl, client_ip,
-            )
-            if media_diag_enabled():
-                logger.info(
-                    "【302跳转服务】签发诊断: 新签发 pickcode=%s url=%s ttl=%ss ua=%s refresh=%s",
-                    pickcode, describe_media_url(download_url), ttl,
-                    user_agent[:60], force_refresh,
+            if await self._playback_log_allowed(
+                "fetch_success", pickcode, client_ip
+            ):
+                logger.debug(
+                    "【302跳转服务】获取 115 下载地址成功: pickcode=%s file_name=%s ttl=%ss ip=%s",
+                    pickcode, file_name, ttl, client_ip,
                 )
+            if media_diag_enabled():
+                if await self._playback_log_allowed(
+                    "new_issue_diag", pickcode, client_ip
+                ):
+                    logger.info(
+                        "【302跳转服务】签发诊断: 新签发 pickcode=%s url=%s ttl=%ss ua=%s refresh=%s",
+                        pickcode, describe_media_url(download_url), ttl,
+                        user_agent[:60], force_refresh,
+                    )
             return self._build_302(download_url, pickcode, file_name)
 
     def _build_302(self, url: str, pickcode: str, file_name: str = "") -> Response:

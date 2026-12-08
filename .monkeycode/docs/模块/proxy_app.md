@@ -100,6 +100,7 @@ _playback_info_strm_direct_play()
 | playback_url_cache | 全局 | 90s（解析失败 5s） | 缓存 `(url, resolved)` 元组，保留解析成功标志 |
 | strm_source_cache | 全局 | 6h | STRM 源 URL 缓存（覆盖整次播放会话，供续传重新解析） |
 | playback_user_cache | 全局 | 300s | 用户关联缓存 |
+| playback_log_deduper | 全局 | 30s 固定窗口 | 播放日志去重，最多 4096 键，LRU 淘汰 |
 
 `playback_url_cache` 的写入由 `playback_url_key_lock`（按 `item_id + MediaSourceId + 用户 + 请求头` 隔离的互斥锁）保护，同一媒体源并发播放时仅第一个请求执行 PlaybackInfo 回源与重定向链解析，其余请求复用缓存结果。缓存底层为 `AsyncTtlCache`（OrderedDict 实现的 TTL + LRU 淘汰）。
 
@@ -112,11 +113,12 @@ _playback_info_strm_direct_play()
 - 半身后断时 `stream()` 以已交付绝对字节 `seg_next` 为基准，换链后只接受 206 且 `Content-Range` 起点精确匹配的响应。
 - 首次解析把 STRM 源地址记入 `request.state.strm_source_url`，续传时即使各级缓存过期也能重新解析；换链给跳转地址加 `refresh=1`，强制 302 服务重新签发。
 - 诊断日志（默认关闭，管理面板「播放诊断日志」开关即时生效）覆盖签发、302 下发、上游拒绝（含响应体摘要）与外发请求头名列表；直链签名参数与请求头的值经 `utils.describe_media_url()` / `describe_headers()` 脱敏，不落盘。
+- 流代理重试、续传、302 下发与强制 DirectPlay 等高频日志按“事件 + 媒体标识 + 客户端 IP”做 30 秒固定窗口去重；请求跳转服务时附加 `X-STRM-Session-Id` 与 `X-STRM-Client-IP`，CDN 请求头继续使用安全白名单。
 - 已知观察项：高密度取流时上游可能返回 `403 / 115 pmt 3-2`，与请求密度强相关，当前按观察处理，详见[播放模式与诊断](../专有概念/播放模式与诊断.md)。
 
 ## 依赖
 
 - **external_players** — 外部播放器注入
 - **config_manager** — pin_rules 解析
-- **utils** — `AsyncTtlCache`、`AsyncKeyLock`（缓存击穿防护）
+- **utils** — `AsyncTtlCache`、`AsyncKeyLock`、`PlaybackLogDeduper`（缓存击穿与播放日志窗口去重）
 - **logger** — 日志

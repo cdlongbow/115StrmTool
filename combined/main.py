@@ -29,6 +29,7 @@ EMBY_SERVER = None
 EMBY_THREAD = None
 P115_REDIRECT_SERVER = None
 P115_REDIRECT_THREAD = None
+P115_REDIRECT_SERVICE = None
 ADMIN_SERVER = None
 P115_CLIENT_WRAPPER = None
 _shutdown_event = threading.Event()
@@ -171,12 +172,15 @@ def _stop_p115_redirect() -> bool:
 
     :return bool: 确认停止时返回 True
     """
-    global P115_REDIRECT_SERVER, P115_REDIRECT_THREAD
+    global P115_REDIRECT_SERVER, P115_REDIRECT_THREAD, P115_REDIRECT_SERVICE
     with _service_lock:
         if not _stop_server(P115_REDIRECT_SERVER, P115_REDIRECT_THREAD, "P115 Redirect"):
             return False
         P115_REDIRECT_SERVER = None
         P115_REDIRECT_THREAD = None
+        if P115_REDIRECT_SERVICE is not None:
+            P115_REDIRECT_SERVICE.close()
+            P115_REDIRECT_SERVICE = None
         _teardown_p115_client()
         set_p115_status(False)
         return True
@@ -301,7 +305,7 @@ def _start_p115() -> bool:
 
     :return bool: 启动成功、未启用或未配置 Cookie 时返回 True
     """
-    global P115_REDIRECT_SERVER, P115_REDIRECT_THREAD, P115_CLIENT_WRAPPER
+    global P115_REDIRECT_SERVER, P115_REDIRECT_THREAD, P115_REDIRECT_SERVICE, P115_CLIENT_WRAPPER
     with _service_lock:
         if P115_REDIRECT_SERVER is not None or (P115_REDIRECT_THREAD and P115_REDIRECT_THREAD.is_alive()):
             return True
@@ -329,6 +333,7 @@ def _start_p115() -> bool:
         checkin_scheduler.start()
 
         svc = RedirectService(client)
+        P115_REDIRECT_SERVICE = svc
         redirect_app = svc.create_app()
         try:
             if _port_in_use(config.get("redirect_host", "0.0.0.0"), int(config.get("redirect_port", 3333))):
@@ -348,6 +353,9 @@ def _start_p115() -> bool:
                 _stop_server(server, thread, "P115 Redirect")
                 P115_REDIRECT_SERVER = None
                 P115_REDIRECT_THREAD = None
+                if P115_REDIRECT_SERVICE is not None:
+                    P115_REDIRECT_SERVICE.close()
+                    P115_REDIRECT_SERVICE = None
                 _teardown_p115_client()
                 set_p115_status(False)
                 logger.error("P115 302 跳转服务启动失败: 服务线程未完成绑定")
@@ -365,6 +373,9 @@ def _start_p115() -> bool:
                 _stop_server(P115_REDIRECT_SERVER, P115_REDIRECT_THREAD, "P115 Redirect")
             P115_REDIRECT_SERVER = None
             P115_REDIRECT_THREAD = None
+            if P115_REDIRECT_SERVICE is not None:
+                P115_REDIRECT_SERVICE.close()
+                P115_REDIRECT_SERVICE = None
             _teardown_p115_client()
             set_p115_status(False)
             return False

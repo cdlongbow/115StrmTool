@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, quote, urljoin, urlparse, urlsplit
 from utils import (
     AsyncKeyLock,
     AsyncTtlCache,
+    PlaybackLogDeduper,
     describe_headers,
     describe_media_url,
     media_diag_enabled,
@@ -717,6 +718,56 @@ def _real_client_ip(request: Request) -> str:
     return request.client.host if request.client else ""
 
 
+def _pickcode_from_url(url: str) -> str:
+    """
+    从 STRM 跳转地址中提取合法 pickcode
+
+    :param url (str): STRM 源地址
+
+    :return str: 合法 pickcode，缺失或非法时返回空字符串
+    """
+    try:
+        values = parse_qs(urlsplit(url).query).get("pickcode", [])
+    except ValueError:
+        return ""
+    pickcode = values[0] if values else ""
+    if len(pickcode) == 17 and pickcode.isalnum():
+        return pickcode
+    return ""
+
+
+def _playback_log_identifier(request: Request, item_id: str) -> str:
+    """
+    获取播放日志媒体标识，优先使用请求中解析出的 pickcode
+
+    :param request (Request): 当前播放请求
+    :param item_id (str): Emby 媒体项 ID
+
+    :return str: pickcode 或 item_id
+    """
+    return getattr(request.state, "strm_pickcode", "") or item_id
+
+
+async def _playback_log_allowed(request: Request, event: str, identifier: str) -> bool:
+    """
+    判断代理播放日志是否应在当前 30 秒窗口输出
+
+    :param request (Request): 当前播放请求
+    :param event (str): 播放事件类型
+    :param identifier (str): 媒体标识，优先 pickcode，缺失时使用 item_id
+
+    :return bool: 当前窗口首次出现返回 True
+    """
+    if not identifier:
+        return True
+    deduper = getattr(request.app.state, "playback_log_deduper", None)
+    if deduper is None:
+        return True
+    return await deduper.allow(
+        f"proxy:{event}:{identifier}:{_real_client_ip(request)}"
+    )
+
+
 def _is_private_source(request: Request) -> bool:
     """
     判断请求来源是否属于私有网段，用于流代理模式的局域网硬门禁
@@ -926,7 +977,9 @@ def create_app(
             ttl=PLAYBACK_SESSION_CACHE_TTL_SECONDS, max_size=500
         )
         app.state.playback_url_key_lock = AsyncKeyLock()
+        app.state.playback_log_deduper = PlaybackLogDeduper()
         yield
+        app.state.playback_log_deduper.clear()
         await app.state.http_client_follow.aclose()
         await app.state.http_client_no_follow.aclose()
 
@@ -1229,12 +1282,14 @@ def create_app(
 
             # 记录源地址供本次请求后续续传使用（仅内存态，不跨请求）
             request.state.strm_source_url = http_path
+            request.state.strm_pickcode = _pickcode_from_url(http_path)
 
             # 解析重定向链：STRM 中的跳转 URL -> 115 CDN 直链
             # 使用 follow_redirects=False 避免实际请求 CDN
             client_no_follow = request.app.state.http_client_no_follow
             fwd_headers = _build_media_upstream_headers(request)
             fwd_headers["X-STRM-Session-Id"] = _playback_session_id(request)
+            fwd_headers["X-STRM-Client-IP"] = _real_client_ip(request)
             # 换链/续传场景强制重新签发：否则 302 服务仍返回缓存里的旧地址，
             # 表现为连续 403「换新链」却始终换不到新链
             resolve_url = (
@@ -1354,18 +1409,24 @@ def create_app(
 
             if not cur_resolved:
                 last_error = "unresolved redirect target"
-                logger.info(
-                    "流代理目标未解析为直链，换新链: item_id=%s attempt=%s",
-                    item_id, attempt,
-                )
+                if await _playback_log_allowed(
+                    request, "stream_target_unresolved", _playback_log_identifier(request, item_id)
+                ):
+                    logger.info(
+                        "流代理目标未解析为直链，换新链: item_id=%s attempt=%s",
+                        item_id, attempt,
+                    )
                 continue
 
             if media_diag_enabled():
-                logger.info(
-                    "流代理外发请求头诊断: item_id=%s attempt=%s url=%s headers=%s",
-                    item_id, attempt, describe_media_url(cur_url),
-                    describe_headers(fwd_headers),
-                )
+                if await _playback_log_allowed(
+                    request, "stream_request_headers", _playback_log_identifier(request, item_id)
+                ):
+                    logger.info(
+                        "流代理外发请求头诊断: item_id=%s attempt=%s url=%s headers=%s",
+                        item_id, attempt, describe_media_url(cur_url),
+                        describe_headers(fwd_headers),
+                    )
             try:
                 upstream = await wait_for(
                     client.send(
@@ -1444,10 +1505,13 @@ def create_app(
                             )
                 finally:
                     await upstream.aclose()
-                logger.info(
-                    "流代理上游不可用，准备换新链重试: item_id=%s attempt=%s status=%s",
-                    item_id, attempt, status,
-                )
+                if await _playback_log_allowed(
+                    request, "stream_upstream_retry", _playback_log_identifier(request, item_id)
+                ):
+                    logger.info(
+                        "流代理上游不可用，准备换新链重试: item_id=%s attempt=%s status=%s",
+                        item_id, attempt, status,
+                    )
                 continue
 
             if status == 304:
@@ -1539,20 +1603,26 @@ def create_app(
                         continue
                     if resume_url is None or not resume_resolved:
                         last_reason = "resolve returned no target"
-                        logger.info(
-                            "流代理续传未取到直链，换新链: item_id=%s attempt=%s",
-                            item_id, resume_attempt,
-                        )
+                        if await _playback_log_allowed(
+                            request, "stream_resume_retry", _playback_log_identifier(request, item_id)
+                        ):
+                            logger.info(
+                                "流代理续传未取到直链，换新链: item_id=%s attempt=%s",
+                                item_id, resume_attempt,
+                            )
                         continue
                     resume_headers = _build_resume_headers(
                         fwd_headers, next_offset, end_offset
                     )
                     if media_diag_enabled():
-                        logger.info(
-                            "流代理续传外发请求头诊断: item_id=%s attempt=%s next=%s headers=%s",
-                            item_id, resume_attempt, next_offset,
-                            describe_headers(resume_headers),
-                        )
+                        if await _playback_log_allowed(
+                            request, "stream_resume_headers", _playback_log_identifier(request, item_id)
+                        ):
+                            logger.info(
+                                "流代理续传外发请求头诊断: item_id=%s attempt=%s next=%s headers=%s",
+                                item_id, resume_attempt, next_offset,
+                                describe_headers(resume_headers),
+                            )
                     try:
                         seg = await wait_for(
                             client.send(
@@ -1579,10 +1649,13 @@ def create_app(
                         seg.headers.get("content-range", "")
                     )
                     if seg.status_code == 206 and actual_start == next_offset:
-                        logger.info(
-                            "流代理已换新链续传: item_id=%s next=%s attempt=%s",
-                            item_id, next_offset, resume_attempt,
-                        )
+                        if await _playback_log_allowed(
+                            request, "stream_resume_success", _playback_log_identifier(request, item_id)
+                        ):
+                            logger.info(
+                                "流代理已换新链续传: item_id=%s next=%s attempt=%s",
+                                item_id, next_offset, resume_attempt,
+                            )
                         return seg
                     last_reason = f"resume status {seg.status_code} start {actual_start}"
                     if seg.status_code in (403, 404) or seg.status_code >= 500:
@@ -2008,12 +2081,15 @@ def create_app(
                     if resolved_ok:
                         ms["Path"] = final_url
                         if media_diag_enabled():
-                            logger.info(
-                                "302 直链下发诊断: item_id=%s url=%s ua=%s headers=%s",
-                                item_id, describe_media_url(final_url),
-                                (fwd_headers.get("user-agent") or "")[:80],
-                                describe_headers(fwd_headers),
-                            )
+                            if await _playback_log_allowed(
+                                request, "redirect_issued", _playback_log_identifier(request, item_id)
+                            ):
+                                logger.info(
+                                    "302 直链下发诊断: item_id=%s url=%s ua=%s headers=%s",
+                                    item_id, describe_media_url(final_url),
+                                    (fwd_headers.get("user-agent") or "")[:80],
+                                    describe_headers(fwd_headers),
+                                )
                     else:
                         if media_diag_enabled():
                             logger.info(
@@ -2030,11 +2106,14 @@ def create_app(
                 user_cache.put(user_key, uid)
 
         reason = "STRM" if is_strm else "路径替换"
-        logger.info(
-            "PlaybackInfo: %s 已强制 DirectPlay item_id=%s",
-            reason,
-            item_id,
-        )
+        if await _playback_log_allowed(
+            request, "force_direct_play", _playback_log_identifier(request, item_id)
+        ):
+            logger.info(
+                "PlaybackInfo: %s 已强制 DirectPlay item_id=%s",
+                reason,
+                item_id,
+            )
         return _with_raw_headers(
             JSONResponse(content=data, status_code=200),
             [

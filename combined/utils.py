@@ -99,6 +99,37 @@ class AsyncTtlCache:
             del self._data[k]
 
 
+class PlaybackLogDeduper:
+    """
+    播放日志固定窗口去重器
+
+    同一键在窗口内只放行一次，命中时不刷新 TTL，保证持续流量按固定窗口输出
+    """
+
+    def __init__(self, ttl: float = 30.0, max_size: int = 4096):
+        self._cache = AsyncTtlCache(ttl=ttl, max_size=max_size)
+
+    async def allow(self, key: str) -> bool:
+        """
+        判断播放日志是否应在当前窗口输出
+
+        :param key (str): 播放日志去重键
+
+        :return bool: 当前窗口首次出现返回 True，重复出现返回 False
+        """
+        async with self._cache.lock:
+            if self._cache.get(key) is not None:
+                return False
+            self._cache.put(key, True)
+            return True
+
+    def clear(self) -> None:
+        """
+        清空全部播放日志去重状态
+        """
+        self._cache.clear()
+
+
 class AsyncKeyLock:
     """
     按 key 隔离的异步互斥锁，无使用者时自动清理

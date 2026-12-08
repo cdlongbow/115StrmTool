@@ -7,6 +7,7 @@
 """
 import asyncio
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -88,6 +89,41 @@ def test_expired_url_not_cached():
     assert wrapper.get_download_url_with_ua.call_count == 2, (
         "已过期地址不得进入缓存，第二次请求应重新回源"
     )
+
+
+def test_cache_hit_diag_uses_30_second_window(monkeypatch):
+    svc = _build_service(int(time.time()) + 3600)
+    module_globals = svc._playback_log_allowed.__globals__
+    monkeypatch.setitem(module_globals, "media_diag_enabled", lambda: True)
+
+    async def _run():
+        async with _async_client(svc) as client:
+            return [
+                await client.get(API_PATH, params={"pickcode": PICKCODE})
+                for _ in range(3)
+            ]
+
+    with patch.object(module_globals["logger"], "info") as info_log:
+        responses = asyncio.run(_run())
+
+    assert [response.status_code for response in responses] == [302, 302, 302]
+    messages = [call.args[0] for call in info_log.call_args_list]
+    assert sum("签发诊断: 新签发" in message for message in messages) == 1
+    assert sum("签发诊断: 缓存命中" in message for message in messages) == 1
+
+
+def test_internal_client_ip_header_requires_loopback_peer():
+    from redirect_service import RedirectService
+
+    request = SimpleNamespace(
+        headers={"x-strm-client-ip": "192.168.1.50"},
+        client=SimpleNamespace(host="127.0.0.1"),
+    )
+    assert RedirectService._real_client_ip(request) == "192.168.1.50"
+
+    request.client.host = "192.168.1.10"
+    request.headers["x-forwarded-for"] = "192.168.1.60"
+    assert RedirectService._real_client_ip(request) == "192.168.1.60"
 
 
 def test_ttl_capped_at_default():

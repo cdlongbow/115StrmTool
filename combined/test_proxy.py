@@ -35,11 +35,59 @@ class TestPlaybackSessionIdentity:
         request = self._request({
             "user-agent": "Emby",
             "x-strm-session-id": "session",
+            "x-strm-client-ip": "192.168.1.50",
             "x-emby-device-id": "device-a",
         })
         headers = _build_media_upstream_headers(request)
         assert "x-strm-session-id" not in headers
+        assert "x-strm-client-ip" not in headers
         assert "x-emby-device-id" not in headers
+
+    def test_playback_log_window_uses_event_and_client_ip(self):
+        import asyncio
+        from proxy_app import _playback_log_allowed
+        from utils import PlaybackLogDeduper
+
+        deduper = PlaybackLogDeduper()
+        request = self._request({}, "192.168.1.10")
+        request.app = SimpleNamespace(
+            state=SimpleNamespace(playback_log_deduper=deduper)
+        )
+
+        async def _run():
+            assert await _playback_log_allowed(request, "retry", "item-1") is True
+            assert await _playback_log_allowed(request, "retry", "item-1") is False
+            assert await _playback_log_allowed(request, "resume", "item-1") is True
+            request.client.host = "192.168.1.11"
+            assert await _playback_log_allowed(request, "retry", "item-1") is True
+
+        asyncio.run(_run())
+
+    def test_pickcode_from_url_and_log_identifier(self):
+        from proxy_app import _pickcode_from_url, _playback_log_identifier
+
+        pickcode = "a" * 17
+        assert _pickcode_from_url(
+            f"http://redirect.test/redirect_url?pickcode={pickcode}"
+        ) == pickcode
+        assert _pickcode_from_url("http://redirect.test/redirect_url?pickcode=bad") == ""
+        request = self._request({})
+        request.state = SimpleNamespace(strm_pickcode=pickcode)
+        assert _playback_log_identifier(request, "item-1") == pickcode
+        request.state.strm_pickcode = ""
+        assert _playback_log_identifier(request, "item-1") == "item-1"
+
+    def test_playback_log_without_deduper_falls_back_to_allow(self):
+        import asyncio
+        from proxy_app import _playback_log_allowed
+
+        request = self._request({})
+        request.app = SimpleNamespace(state=SimpleNamespace())
+
+        async def _run():
+            return await _playback_log_allowed(request, "retry", "item-1")
+
+        assert asyncio.run(_run()) is True
 
 
 class TestApplyPinRules:
