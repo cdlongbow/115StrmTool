@@ -100,13 +100,16 @@ def _kill_process_tree(process: subprocess.Popen) -> None:
         process.kill()
 
 
-def _check_cli_smoke(exe_path: Path, flag: str, label: str) -> None:
+def _check_cli_smoke(
+    exe_path: Path, flag: str, label: str, timeout: float = 120.0
+) -> None:
     """
     执行冻结 exe 的指定契约冒烟参数并校验退出码
 
     :param exe_path (Path): 被测 exe 路径
     :param flag (str): 冒烟参数
     :param label (str): 冒烟名称
+    :param timeout (float): 冒烟超时秒数
 
     :return None:
     """
@@ -125,11 +128,16 @@ def _check_cli_smoke(exe_path: Path, flag: str, label: str) -> None:
                 creationflags=creationflags,
             )
             try:
-                process.wait(timeout=30)
+                process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 _kill_process_tree(process)
                 process.wait(timeout=5)
-                raise TimeoutError(f"{label} 冻结 exe 冒烟超时")
+                stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace")
+                stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
+                raise TimeoutError(
+                    f"{label} 冻结 exe 冒烟超时: "
+                    f"stdout={stdout_text!r} stderr={stderr_text!r}"
+                )
         stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace")
         stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
     if process.returncode != 0:

@@ -551,17 +551,21 @@ def _run_sdk_smoke() -> None:
     :return None:
     """
     expected_versions = {"p115client": "0.0.9.8", "full-strm-sync": "0.1.6"}
+    print("SDK smoke: checking distribution versions", flush=True)
     actual_versions = {
         name: distribution_version(name) for name in expected_versions
     }
+    print(f"SDK smoke: versions={actual_versions}", flush=True)
     for name, expected in expected_versions.items():
         if actual_versions[name] != expected:
             raise RuntimeError(
                 f"{name} 版本不符: expected={expected} actual={actual_versions[name]}"
             )
+    print("SDK smoke: importing dependencies", flush=True)
     for module_name in ("p115client", "full_strm_sync", "magnet2torrent", "aiohttp"):
         import_module(module_name)
 
+    print("SDK smoke: initializing client wrapper", flush=True)
     from p115_client_wrapper import P115ClientWrapper
 
     wrapper = P115ClientWrapper("UID=1;CID=1;SEID=1")
@@ -570,6 +574,7 @@ def _run_sdk_smoke() -> None:
             raise RuntimeError("P115ClientWrapper 未能初始化真实 SDK")
     finally:
         wrapper.close()
+    print("SDK smoke: client wrapper ready", flush=True)
     print(
         "SDK smoke OK: "
         f"p115client={actual_versions['p115client']} "

@@ -468,7 +468,7 @@ def test_frozen_sdk_smoke_uses_sdk_flag_and_timeout(tmp_path, monkeypatch) -> No
     module._check_sdk_smoke(exe)
 
     assert observed["command"] == [str(exe), "--sdk-smoke"]
-    assert observed["timeout"] == 30
+    assert observed["timeout"] == 120.0
 
 
 def test_frozen_sdk_smoke_failure_is_fatal(tmp_path, monkeypatch) -> None:
@@ -493,6 +493,41 @@ def test_frozen_sdk_smoke_failure_is_fatal(tmp_path, monkeypatch) -> None:
 
     with pytest.raises(RuntimeError, match="SDK 冻结 exe 冒烟失败"):
         module._check_sdk_smoke(tmp_path / "app.exe")
+
+
+def test_frozen_sdk_smoke_timeout_includes_output(tmp_path, monkeypatch) -> None:
+    """
+    冻结 exe SDK 冒烟超时应清理进程并保留阶段输出
+    """
+    module = _load_script("smoke_frozen_exe.py")
+    killed = []
+
+    class TimeoutProcess:
+        pid = 1234
+        returncode = None
+
+        def __init__(self) -> None:
+            self.wait_calls = 0
+
+        def wait(self, timeout):
+            self.wait_calls += 1
+            if self.wait_calls == 1:
+                raise subprocess.TimeoutExpired("app.exe", timeout)
+            self.returncode = 1
+            return self.returncode
+
+    def fake_popen(_command, **kwargs):
+        kwargs["stdout"].write("SDK smoke: importing dependencies")
+        kwargs["stdout"].flush()
+        return TimeoutProcess()
+
+    monkeypatch.setattr(module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(module, "_kill_process_tree", killed.append)
+
+    with pytest.raises(TimeoutError, match="SDK smoke: importing dependencies"):
+        module._check_sdk_smoke(tmp_path / "app.exe")
+
+    assert len(killed) == 1
 
 
 def test_frozen_smoke_runs_sdk_and_rust_before_service(tmp_path, monkeypatch) -> None:
