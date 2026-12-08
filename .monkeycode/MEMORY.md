@@ -180,7 +180,7 @@ Agent 在任务执行过程中发现的条目应遵循以下格式：
 - Category: Troubleshooting & Debugging
 - Instructions:
   - 账户级去向排查：`/installation/repositories?per_page=100&page=N` 分页（可达数百仓库，本账户 191 个）；`/repos/{o}/{r}/actions/artifacts` 与 `/actions/runs?per_page=1` 取 total_count；按 artifacts 的 size_in_bytes 排序定位大户
-  - 本账户配额真实大头是**他人项目 fork**（javinizer-go/MovieClaw/amane 等），同步上游后其 CI 在本账户跑构建并堆产物；own 仓库已改 Release Assets 直传后为 0 产物。治理方案：删旧产物 + 关 fork 仓库 Actions（上游发布不受影响）
+  - 本账户配额真实大头是**他人项目 fork**（javinizer-go/MovieClaw/amane 等），同步上游后其 CI 在本账户跑构建并堆产物；own 仓库正式产物走 Release Assets，但 release workflow 在失败时仍上传 `release-diagnostics-<tag>` artifact（2026-12-08 实测约 45.5 MB，retention 7 天），排障完成后应及时清理
   - git credential 提供的是 **GitHub App installation token**，只覆盖已装 App 的仓库与 repo 类权限；`/actions/permissions`、账单、`/user/repos` 一律 403 `Resource not accessible by integration`。验证「Actions 是否禁用」改用 runs 计数基线快照，能读 `actions/permissions` 的必须由用户 UI 操作
   - 该 token 有效范围约 50-190 个仓库（分页可达），逐仓库 DELETE artifact（204 成功 / 410 已删可忽略）是唯一可行清理路径；批量循环用 `subprocess.run(["curl","-H",AUTH,...])` 传头，避免命令拼接泄漏 token
   - 沙箱内 python `urllib` 走后台终端时 TLS 易断（`TLS connection has been closed`）、`asyncio` 嵌套易崩；批量 API 一律 foreground + `curl` 子进程，后台仅用于长跑循环
