@@ -269,7 +269,7 @@ class Database:
         base = parent_prefix.rstrip("/") or "/"
         if base == "/":
             cursor = self.conn.execute(
-                "SELECT pickcode, pan_path, local_strm_path, sha1 "
+                "SELECT pickcode, file_name, pan_path, local_strm_path, sha1 "
                 "FROM files WHERE status='active'"
             )
         else:
@@ -279,11 +279,26 @@ class Database:
                 .replace("_", "\\_")
             )
             cursor = self.conn.execute(
-                "SELECT pickcode, pan_path, local_strm_path, sha1 FROM files "
+                "SELECT pickcode, file_name, pan_path, local_strm_path, sha1 FROM files "
                 "WHERE status='active' AND (pan_path = ? OR pan_path LIKE ? ESCAPE '\\')",
                 (base, escaped + "/%"),
             )
         return [dict(row) for row in cursor.fetchall()]
+
+    def has_active_file_at_path(self, local_path: str) -> bool:
+        """
+        查询指定本地路径是否已被活跃媒体记录占用
+
+        :param local_path (str): 本地文件路径
+
+        :return bool: 存在相同路径的活跃媒体记录时为 True
+        """
+        cursor = self.conn.execute(
+            "SELECT 1 FROM files WHERE status='active' "
+            "AND local_strm_path=? COLLATE NOCASE LIMIT 1",
+            (local_path,),
+        )
+        return cursor.fetchone() is not None
 
     def mark_file_deleted(self, pickcode: str):
         self.conn.execute(

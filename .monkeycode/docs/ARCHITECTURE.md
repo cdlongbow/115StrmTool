@@ -101,7 +101,7 @@ MoviePilot-Windows/
 **被依赖**: `strm_generator`（写入 STRM 时使用此服务地址），`proxy_app`（播放时解析跳转）
 
 ### STRM 文件生成器
-**目的**: 遍历 115 网盘目录，为媒体文件生成 STRM 占位文件
+**目的**: 遍历 115 网盘目录，为媒体文件生成 STRM 占位文件，并在清理开关开启时删除已确认消失的 STRM 与严格关联的 NFO、剧照、字幕
 **位置**: `combined/strm_generator.py`
 **依赖**: `p115_client_wrapper`, `fast_scan`, `database`, `config_manager`
 **被依赖**: 管理 API（用户触发同步）

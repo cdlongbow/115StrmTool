@@ -361,8 +361,8 @@ function stopPolling(h) {
   </div>
   <div class="card" style="display:flex;flex-direction:row;align-items:center;gap:8px;padding:12px 16px;font-size:13px">
     <input type="checkbox" id="p115_cleanup_deleted_strm" style="width:auto">
-    <label for="p115_cleanup_deleted_strm" style="margin:0" title="开启后，全量或增量同步完成时会自动删除本地残留的 .strm 文件（这些文件对应的视频在 115 网盘里已经被删除了）。关闭时增量同步只提示不删除。如果同步过程中网络不稳定，可能误删文件，建议确认同步稳定后再开启。">同步后清理残留 STRM 文件</label>
-    <span style="color:#999;margin-left:4px">（高危！开启后全量/增量同步都会自动删除网盘已不存在文件的 .strm）</span>
+    <label for="p115_cleanup_deleted_strm" style="margin:0" title="开启后，全量或增量同步完成时会自动删除本地残留的 .strm 文件，以及可明确归属到该媒体的 NFO、剧照和字幕。共享图片、节目或剧集 NFO 等无法明确归属的文件会保留。关闭时增量同步只提示不删除。如果同步过程中网络不稳定，可能误删文件，建议确认同步稳定后再开启。">同步后清理残留文件</label>
+    <span style="color:#999;margin-left:4px">（高危！开启后全量/增量同步都会自动删除网盘已不存在文件的 STRM 与关联 NFO、剧照、字幕）</span>
   </div>
   <div class="card" style="display:flex;flex-direction:row;align-items:center;gap:8px;padding:12px 16px;font-size:13px">
     <input type="checkbox" id="p115_fast_scan" style="width:auto">
@@ -370,7 +370,7 @@ function stopPolling(h) {
   </div>
   <div class="card" style="padding:12px 16px;font-size:13px;color:#888;line-height:1.8">
     <b>增量同步说明：</b><br>
-    基于上次同步记录对比 SHA1，处理新增/变更文件，跳过未变动文件；开启「同步后清理残留」时才会删除网盘已不存在文件对应的 STRM。<br>
+    基于上次同步记录对比 SHA1，处理新增/变更文件，跳过未变动文件；开启「同步后清理残留」时才会删除网盘已不存在文件对应的 STRM 与关联 NFO、剧照、字幕，关闭时全部保留。<br>
     网盘内文件夹改名或移动时，本地目录会按条件整体搬移（含字幕、NFO、剧照）。首次运行会自动执行全量同步建立基准。
   </div>
   <div class="card"><h2>同步记录 <button class="btn-sm btn-outline" onclick="clearSyncHistory()" style="float:right;color:#ea4335">清空记录</button></h2><div id="syncHistory"><p>加载中...</p></div></div>

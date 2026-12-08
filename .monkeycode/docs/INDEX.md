@@ -26,7 +26,7 @@ REST API 端点、配置结构、STRM 文件格式和外部播放器列表。集
 | 应用入口与编排 | 服务启动/停止、生命周期管理 | `combined/main.py` |
 | Emby 反向代理 | 三态播放模式、PlaybackInfo 拦截、流代理断点续传、诊断日志、JS 修补 | `combined/proxy_app.py` |
 | 115 跳转服务 | pickcode 解析、UA 绑定下载、URL 缓存、`refresh=1` 强制重新签发 | `combined/redirect_service.py` |
-| STRM 文件生成器 | 目录遍历、STRM 写入、附属元数据下载 | `combined/strm_generator.py` |
+| STRM 文件生成器 | 目录遍历、STRM 写入、附属元数据下载、残留清理 | `combined/strm_generator.py` |
 | 快速整树扫描 | 递归整树端点一次取整棵子树、端点不可用自动回退 | `combined/fast_scan.py` |
 | 版本号显示 | 发布号由 CI 按 tag 注入，概览页/启动日志/托盘悬停显示，本地回退 dev | `combined/app_metadata.py` |
 | 115 客户端封装 | 加密下载 API、二维码登录、文件浏览 | `combined/p115_client_wrapper.py` |
@@ -79,7 +79,7 @@ REST API 端点、配置结构、STRM 文件格式和外部播放器列表。集
 # 开发运行
 python combined/main.py --no-tray
 
-# 运行单元测试（532 个用例）
+# 运行单元测试（542 个用例）
 cd combined && python -m pytest -q
 
 # 排查播放问题：先在管理面板「Emby 配置」开启「播放诊断日志」（立即生效），再在 logs/combined.log 检索「签发诊断」「流代理拒绝诊断」「流代理外发请求头诊断」

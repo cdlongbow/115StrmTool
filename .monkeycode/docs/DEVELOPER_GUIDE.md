@@ -107,14 +107,14 @@ python build_exe.py
 | 工具 | 命令 | 目的 |
 |------|------|------|
 | 静态检查 | `ruff check .`（仓库根目录） | 未定义名、未用导入、语法错误（规则集见根目录 `ruff.toml`，仅 F + E9） |
-| 单元测试 | `cd combined && python -m pytest -q` | 全量回归验证（532 个） |
+| 单元测试 | `cd combined && python -m pytest -q` | 全量回归验证（542 个） |
 | 覆盖率门禁 | `cd combined && python -m pytest --cov=. --cov-config=.coveragerc --cov-report=json:coverage.json && python ../scripts/check_coverage.py coverage.json` | 生产代码总覆盖率与关键模块阈值 |
 | 真实 SDK 契约 | `python scripts/smoke_sdk_contract.py` | 校验锁包安装后的关键符号与调用签名 |
 | 前端行为 | `python scripts/check_inline_js.py combined/web/index.html && node scripts/test_frontend.js` | 内联脚本语法与管理面板交互回归 |
 | Python 语法检查 | `python3 -c "import ast; ast.parse(open('combined/*.py').read())"` | 语法验证 |
 | 导入检查 | `python3 -c "import sys; sys.path.insert(0, 'combined'); import <module>"` | 模块导入验证 |
 
-测试说明：日常 CI（`.github/workflows/ci.yml`）在 Python 3.12 与 3.14 矩阵上运行哈希锁定依赖安装、`pip check`、真实 SDK 契约、Ruff、Node 前端行为测试、覆盖率门禁、全量 pytest 和每个测试文件独立进程执行。发版流水线在 Windows 上重复关键门禁，冻结 exe 冒烟通过后上传 exe、SHA-256 校验文件和依赖清单，失败时保留诊断产物。测试的重量级依赖替身统一定义在 `combined/conftest.py`，仅替换确实缺失的模块，已安装或已导入的真实模块保持不变。需要真实 SDK 时执行 `bash scripts/setup_py314.sh /tmp/opencode/py314-venv --test`，脚本会按哈希安装 `combined/requirements-dev.lock` 并校验解释器版本与依赖一致性。`full_strm_sync` 只带 cp312 ABI wheel 且未发布到 PyPI，Python 3.14 下预期跳过，程序走纯 Python 生成路径；恢复 Rust 加速需先完成上游 0.1.6 配置与结果契约适配，再用真实 wheel 做非 mock 冒烟。
+测试说明：日常 CI（`.github/workflows/ci.yml`）在 Python 3.12 与 3.14 矩阵上运行哈希锁定依赖安装、`pip check`、真实 SDK 契约、Ruff、Node 前端行为测试、覆盖率门禁、全量 pytest 和每个测试文件独立进程执行。发版流水线在 Windows 上重复关键门禁，冻结 exe 冒烟通过后上传 exe、SHA-256 校验文件和依赖清单，失败时保留诊断产物。测试的重量级依赖替身统一定义在 `combined/conftest.py`，仅替换确实缺失的模块，已安装或已导入的真实模块保持不变。需要真实 SDK 时执行 `bash scripts/setup_py314.sh /tmp/opencode/py314-venv --test`，脚本会按哈希安装 `combined/requirements-dev.lock` 并校验解释器版本与依赖一致性。`full_strm_sync` 上游已提供 cp314 ABI wheel，但 0.1.6 的配置与结果契约已变更；本仓库完成适配前固定使用纯 Python 生成路径。恢复 Rust 加速需先重写 10 字段配置与结果写盘集成，再用真实 cp314 wheel 做非 mock 冒烟。
 
 ### 依赖自动升级
 

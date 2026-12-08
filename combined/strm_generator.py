@@ -1,4 +1,5 @@
 import queue
+import re
 import threading
 from os import name as os_name
 from pathlib import Path, PurePosixPath
@@ -13,6 +14,25 @@ from fast_scan import FastScanUnavailable, iter_files_fast
 # 115 目录遍历单次无活动超时（秒）：若 SDK 遍历在该时长内无新文件产出，
 # 判定被阻塞并停止遍历，避免拖垮整个同步任务
 SYNC_TRAVERSE_IDLE_TIMEOUT_SECONDS = 60.0
+
+_SIDECAR_ARTWORK_SUFFIXES = (
+    "-thumb.jpg",
+    "-thumb.png",
+    "-thumb.webp",
+    "-poster.jpg",
+    "-poster.png",
+    "-fanart.jpg",
+    "-landscape.jpg",
+    "-clearlogo.png",
+)
+_SIDECAR_IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+_SIDECAR_SUBTITLE_EXTENSIONS = frozenset(
+    {".srt", ".ssa", ".ass", ".sup", ".pgs", ".sub", ".idx", ".vtt"}
+)
+_SIDECAR_TAG_PATTERN = re.compile(
+    r"^(?:[a-z]{2,3}|forced|default|sdh|cc|hi)"
+    r"(?:[._-](?:[a-z]{2,3}|forced|default|sdh|cc|hi))*$"
+)
 
 
 class TraversalError(RuntimeError):
@@ -398,22 +418,128 @@ class StrmGenerator:
                 owners.setdefault(key, set()).add(record["pickcode"])
         return owners
 
-    def _delete_strm_file(self, strm_path: Path) -> bool:
+    def _delete_media_files(self, strm_path: Path, file_name: str = "") -> bool:
         """
-        删除 STRM 文件并报告本地删除是否成功
+        删除残留 STRM 及其可明确归属的附属文件
 
-        :param strm_path (Path): 待删除文件路径
+        :param strm_path (Path): 待删除 STRM 路径
+        :param file_name (str): 网盘原始媒体文件名
 
-        :return bool: 文件不存在或删除成功时为 True
+        :return bool: STRM 与全部合格附属文件删除成功时为 True
         """
+        try:
+            self._assert_local_containment(strm_path)
+        except ValueError as e:
+            logger.warning("保留越界 STRM 文件 %s: %s", strm_path, e)
+            return False
         try:
             strm_path.unlink()
         except FileNotFoundError:
-            return True
+            pass
         except OSError as e:
             logger.warning("删除 STRM 文件失败 %s: %s", strm_path, e)
             return False
         logger.info("已删除残留 STRM: %s", strm_path)
+        for sidecar_path in self._iter_sidecar_candidates(strm_path, file_name):
+            if self._cancel_flag.is_set():
+                return False
+            if not self._delete_sidecar_file(sidecar_path):
+                return False
+        return True
+
+    def _iter_sidecar_candidates(
+        self, strm_path: Path, file_name: str = ""
+    ) -> Iterator[Path]:
+        """
+        生成与残留 STRM 严格对应的附属文件候选
+
+        :param strm_path (Path): 已删除或待删除的 STRM 路径
+        :param file_name (str): 网盘原始媒体文件名
+
+        :return Iterator: 同目录下的 NFO、剧照与字幕候选路径
+        """
+        bases = {strm_path.stem.casefold()}
+        if file_name:
+            source_name = Path(file_name).name
+            if source_name:
+                bases.add(source_name.casefold())
+                bases.add(Path(source_name).stem.casefold())
+        bases.discard("")
+        try:
+            entries = list(strm_path.parent.iterdir())
+        except OSError:
+            return
+        seen: set = set()
+        for entry in entries:
+            if entry == strm_path or not self._is_sidecar_candidate(entry, bases):
+                continue
+            key = _local_path_key(entry)
+            if key in seen:
+                continue
+            seen.add(key)
+            yield entry
+
+    def _is_sidecar_candidate(self, path: Path, bases: set) -> bool:
+        """
+        判断文件是否符合严格的附属文件命名规则
+
+        :param path (Path): 候选文件路径
+        :param bases (set): 可接受的媒体主干名集合
+
+        :return bool: 文件名为允许的 NFO、剧照或字幕模式时为 True
+        """
+        name = path.name.casefold()
+        suffix = Path(name).suffix.lower()
+        for base in bases:
+            if name == f"{base}.nfo":
+                return True
+            if any(name == f"{base}{item}" for item in _SIDECAR_ARTWORK_SUFFIXES):
+                return True
+            if suffix in _SIDECAR_IMAGE_EXTENSIONS and name == f"{base}{suffix}":
+                return True
+            if suffix not in _SIDECAR_SUBTITLE_EXTENSIONS:
+                continue
+            if name == f"{base}{suffix}":
+                return True
+            prefix = f"{base}."
+            if name.startswith(prefix):
+                tag = name[len(prefix) : -len(suffix)]
+                if tag and _SIDECAR_TAG_PATTERN.fullmatch(tag):
+                    return True
+        return False
+
+    def _delete_sidecar_file(self, path: Path) -> bool:
+        """
+        安全删除单个附属文件候选
+
+        :param path (Path): 附属文件候选路径
+
+        :return bool: 文件不存在、被安全跳过或删除成功时为 True
+        """
+        try:
+            self._assert_local_containment(path)
+        except ValueError as e:
+            logger.warning("保留越界附属文件 %s: %s", path, e)
+            return True
+        if path.is_symlink():
+            logger.debug("保留符号链接附属文件: %s", path)
+            return True
+        if not path.exists():
+            return True
+        if not path.is_file():
+            logger.debug("保留非普通文件附属候选: %s", path)
+            return True
+        if db.has_active_file_at_path(str(path)):
+            logger.warning("保留活跃媒体路径冲突的附属候选: %s", path)
+            return True
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return True
+        except OSError as e:
+            logger.warning("删除附属文件失败 %s: %s", path, e)
+            return False
+        logger.info("已删除残留附属文件: %s", path)
         return True
 
     def _all_enabled_roots_scanned(
@@ -736,7 +862,10 @@ class StrmGenerator:
                             continue
                         if _local_path_key(Path(record["local_strm_path"])) in conflicting_paths:
                             continue
-                        if self._delete_strm_file(Path(record["local_strm_path"])):
+                        if self._delete_media_files(
+                            Path(record["local_strm_path"]),
+                            record.get("file_name", ""),
+                        ):
                             db.mark_file_deleted(record["pickcode"])
                             total_deleted += 1
                         else:
@@ -865,6 +994,7 @@ class StrmGenerator:
                 for record in db.get_active_files_by_parent(pan_path):
                     all_existing[record["pickcode"]] = {
                         "pickcode": record["pickcode"],
+                        "file_name": record.get("file_name", ""),
                         "sha1": record["sha1"],
                         "pan_path": record["pan_path"],
                         "local_strm_path": record["local_strm_path"],
@@ -1019,7 +1149,16 @@ class StrmGenerator:
                                 })
                                 total_changed += 1
                             else:
-                                total_unchanged += 1
+                                if (
+                                    not local_strm_path.exists()
+                                    and not local_strm_path.is_symlink()
+                                ):
+                                    if not self._ensure_strm_file(local_strm_path, pickcode):
+                                        total_failed += 1
+                                        continue
+                                    total_changed += 1
+                                else:
+                                    total_unchanged += 1
                         processed = total_new + total_changed + total_unchanged
                         self._set_progress(
                             "scanning",
@@ -1056,7 +1195,10 @@ class StrmGenerator:
                 else:
                     for pc in deleted_pickcodes:
                         entry = all_existing[pc]
-                        if self._delete_strm_file(Path(entry["local_strm_path"])):
+                        if self._delete_media_files(
+                            Path(entry["local_strm_path"]),
+                            entry.get("file_name", ""),
+                        ):
                             db.mark_file_deleted(pc)
                             total_deleted += 1
                         else:

@@ -68,6 +68,7 @@ class TestIncrementalSync:
             "local_strm_path": str(tmp_dir / "old.strm"),
             "sha1": "sha_old", "parent_id": "/test",
         }])
+        (tmp_dir / "old.strm").write_text("old", encoding="utf-8")
         import strm_generator as sg
         sg._iter_files_115 = _build_fake_iter_files([
             {"name": "old.mp4", "is_dir": False, "pickcode": "old001",
