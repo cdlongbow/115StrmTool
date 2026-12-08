@@ -133,6 +133,56 @@ def test_empty_first_page_zero_count_breaks():
     assert total == 0
 
 
+def test_duplicate_pickcode_within_page_raises():
+    wrapper = FakeWrapper(lambda endpoint, nth: {
+        "state": True,
+        "count": 2,
+        "data": [{"pc": "ab12"}, {"pc": "ab12"}],
+    })
+    with pytest.raises(fast_scan.FastScanUnavailable, match="页内出现重复 pickcode"):
+        fast_scan._fetch_all_files(wrapper, ROOT_CID, None, None)
+
+
+def test_duplicate_pickcode_across_pages_raises():
+    responses = iter([
+        {"state": True, "count": 3, "data": [{"pc": "ab12"}, {"pc": "cd34"}]},
+        {"state": True, "count": 3, "data": [{"pc": "cd34"}, {"pc": "ef56"}]},
+    ])
+    wrapper = FakeWrapper(lambda endpoint, nth: next(responses))
+    with pytest.raises(fast_scan.FastScanUnavailable, match="跨页出现重复 pickcode"):
+        fast_scan._fetch_all_files(wrapper, ROOT_CID, None, None)
+
+
+def test_duplicate_file_id_within_page_raises():
+    wrapper = FakeWrapper(lambda endpoint, nth: {
+        "state": True,
+        "count": 2,
+        "data": [{"pc": "ab12", "fid": "1001"}, {"pc": "cd34", "fid": "1001"}],
+    })
+    with pytest.raises(fast_scan.FastScanUnavailable, match="页内出现重复文件 ID"):
+        fast_scan._fetch_all_files(wrapper, ROOT_CID, None, None)
+
+
+def test_duplicate_file_id_across_pages_raises():
+    responses = iter([
+        {"state": True, "count": 2, "data": [{"pc": "ab12", "fid": "1001"}]},
+        {"state": True, "count": 2, "data": [{"pc": "cd34", "fid": "1001"}]},
+    ])
+    wrapper = FakeWrapper(lambda endpoint, nth: next(responses))
+    with pytest.raises(fast_scan.FastScanUnavailable, match="跨页出现重复文件 ID"):
+        fast_scan._fetch_all_files(wrapper, ROOT_CID, None, None)
+
+
+def test_no_progress_page_raises():
+    responses = iter([
+        {"state": True, "count": 2, "data": [{"pc": "ab12"}]},
+        {"state": True, "count": 2, "data": [{"pc": "ab12"}]},
+    ])
+    wrapper = FakeWrapper(lambda endpoint, nth: next(responses))
+    with pytest.raises(fast_scan.FastScanUnavailable, match="分页无进展"):
+        fast_scan._fetch_all_files(wrapper, ROOT_CID, None, None)
+
+
 def test_state_false_raises():
     def handler(endpoint, nth):
         if endpoint == "files":

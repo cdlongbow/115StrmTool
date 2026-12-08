@@ -144,6 +144,8 @@ def _fetch_all_files(
     :raises FastScanUnavailable: 请求失败或结构异常
     """
     collected: List[Dict[str, Any]] = []
+    seen_pickcodes: set = set()
+    seen_file_ids: set = set()
     offset = 0
     declared_total: Optional[int] = None
     while True:
@@ -189,6 +191,31 @@ def _fetch_all_files(
             break
         if any(not isinstance(item, dict) for item in page):
             raise FastScanUnavailable("递归文件列表包含非对象条目")
+        page_pickcodes: List[str] = []
+        page_file_ids: List[str] = []
+        for item in page:
+            pickcode = str(item.get("pc") or "")
+            if not pickcode:
+                raise FastScanUnavailable("递归文件列表缺少 pickcode，降级逐目录遍历")
+            page_pickcodes.append(pickcode)
+            file_id = item.get("fid") or item.get("file_id")
+            if file_id not in (None, ""):
+                page_file_ids.append(str(file_id))
+        if len(page_pickcodes) != len(set(page_pickcodes)):
+            raise FastScanUnavailable("递归文件列表页内出现重复 pickcode，降级逐目录遍历")
+        if len(page_file_ids) != len(set(page_file_ids)):
+            raise FastScanUnavailable("递归文件列表页内出现重复文件 ID，降级逐目录遍历")
+        if all(pickcode in seen_pickcodes for pickcode in page_pickcodes):
+            raise FastScanUnavailable(
+                f"递归文件列表分页无进展: offset={offset} 已收={len(collected)}，"
+                "降级逐目录遍历"
+            )
+        if any(pickcode in seen_pickcodes for pickcode in page_pickcodes):
+            raise FastScanUnavailable("递归文件列表跨页出现重复 pickcode，降级逐目录遍历")
+        if any(file_id in seen_file_ids for file_id in page_file_ids):
+            raise FastScanUnavailable("递归文件列表跨页出现重复文件 ID，降级逐目录遍历")
+        seen_pickcodes.update(page_pickcodes)
+        seen_file_ids.update(page_file_ids)
         if offset + len(page) > declared_total:
             raise FastScanUnavailable(
                 f"递归文件列表超出声明总数: {offset + len(page)}/{declared_total}"

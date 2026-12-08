@@ -69,6 +69,14 @@ def _attr(name, pickcode, path, sha1="sha1"):
     }
 
 
+def _write_strm(path, pickcode):
+    path.write_text(
+        "http://127.0.0.1:3333/api/v1/plugin/P115StrmHelper/redirect_url"
+        f"?pickcode={pickcode}",
+        encoding="utf-8",
+    )
+
+
 def _fake_iter(items):
     def _iter(*args, **kwargs):
         yield from items
@@ -288,7 +296,7 @@ def test_full_sync_empty_root_cleans_residual(sg_module, gen, db, tmp_path, monk
     _reset_db(db)
     gen._cleanup_deleted = True
     old_path = tmp_path / "old.strm"
-    old_path.write_text("old", encoding="utf-8")
+    _write_strm(old_path, "pc1")
     db.batch_add_files([
         _record("pc1", "old.mp4", "/media/old.mp4", old_path)
     ])
@@ -307,7 +315,7 @@ def test_incremental_unlink_failure_keeps_active(
     _reset_db(db)
     gen._cleanup_deleted = True
     old_path = tmp_path / "old.strm"
-    old_path.write_text("old", encoding="utf-8")
+    _write_strm(old_path, "pc1")
     db.batch_add_files([
         _record("pc1", "old.mp4", "/media/old.mp4", old_path)
     ])
@@ -336,7 +344,7 @@ def test_cleanup_removes_strict_sidecars_and_preserves_shared(
     _reset_db(db)
     gen._cleanup_deleted = True
     old_path = tmp_path / "movie.strm"
-    old_path.write_text("old", encoding="utf-8")
+    _write_strm(old_path, "pc1")
     sidecar_names = (
         "movie.nfo",
         "movie.mkv.nfo",
@@ -403,6 +411,63 @@ def test_cleanup_disabled_preserves_strm_and_sidecars(
     assert db.get_file_by_pickcode("pc1") is not None
 
 
+@pytest.mark.parametrize("sync_type", ["full", "incremental"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        "http://127.0.0.1:3333/redirect?pickcode=other",
+        "not-a-strm-file",
+    ],
+)
+def test_cleanup_preserves_strm_with_mismatched_pickcode(
+    sg_module, gen, db, tmp_path, monkeypatch, sync_type, content
+):
+    _reset_db(db)
+    gen._cleanup_deleted = True
+    old_path = tmp_path / "movie.strm"
+    sidecar_path = tmp_path / "movie.nfo"
+    old_path.write_text(content, encoding="utf-8")
+    sidecar_path.write_text("nfo", encoding="utf-8")
+    db.batch_add_files([
+        _record("pc1", "movie.mkv", "/media/movie.mkv", old_path)
+    ])
+    monkeypatch.setattr(sg_module, "_iter_files_115", _fake_iter([]))
+    mappings = [{"from": "/media", "to": str(tmp_path)}]
+
+    if sync_type == "full":
+        result = gen.full_sync(mappings)
+    else:
+        result = gen.incremental_sync(mappings)
+
+    assert result["deleted"] == 0
+    assert result["failed"] == 1
+    assert old_path.read_text(encoding="utf-8") == content
+    assert sidecar_path.exists()
+    assert db.get_file_by_pickcode("pc1") is not None
+    assert any("归属不符" in note for note in gen._sync_notes)
+
+
+def test_cleanup_missing_strm_still_removes_sidecars(
+    sg_module, gen, db, tmp_path, monkeypatch
+):
+    _reset_db(db)
+    gen._cleanup_deleted = True
+    old_path = tmp_path / "movie.strm"
+    sidecar_path = tmp_path / "movie.nfo"
+    sidecar_path.write_text("nfo", encoding="utf-8")
+    db.batch_add_files([
+        _record("pc1", "movie.mkv", "/media/movie.mkv", old_path)
+    ])
+    monkeypatch.setattr(sg_module, "_iter_files_115", _fake_iter([]))
+
+    result = gen.incremental_sync([{"from": "/media", "to": str(tmp_path)}])
+
+    assert result["deleted"] == 1
+    assert result["failed"] == 0
+    assert not sidecar_path.exists()
+    assert db.get_file_by_pickcode("pc1") is None
+
+
 def test_sidecar_unlink_failure_keeps_media_record_active(
     sg_module, gen, db, tmp_path, monkeypatch
 ):
@@ -410,7 +475,7 @@ def test_sidecar_unlink_failure_keeps_media_record_active(
     gen._cleanup_deleted = True
     old_path = tmp_path / "movie.strm"
     sidecar_path = tmp_path / "movie.nfo"
-    old_path.write_text("old", encoding="utf-8")
+    _write_strm(old_path, "pc1")
     sidecar_path.write_text("nfo", encoding="utf-8")
     db.batch_add_files([
         _record("pc1", "movie.mkv", "/media/movie.mkv", old_path)
@@ -441,7 +506,7 @@ def test_incremental_restores_strm_after_sidecar_failure(
     gen._cleanup_deleted = True
     old_path = tmp_path / "movie.strm"
     sidecar_path = tmp_path / "movie.nfo"
-    old_path.write_text("old", encoding="utf-8")
+    _write_strm(old_path, "pc1")
     sidecar_path.write_text("nfo", encoding="utf-8")
     db.batch_add_files([
         _record("pc1", "movie.mkv", "/media/movie.mkv", old_path)
@@ -482,13 +547,13 @@ def test_incremental_restores_strm_after_sidecar_failure(
 def test_sidecar_cleanup_preserves_active_media_path(gen, db, tmp_path):
     strm_path = tmp_path / "movie.strm"
     sidecar_path = tmp_path / "movie.nfo"
-    strm_path.write_text("old", encoding="utf-8")
+    _write_strm(strm_path, "pc1")
     sidecar_path.write_text("nfo", encoding="utf-8")
     db.batch_add_files([
         _record("pc2", "other.nfo", "/media/other.nfo", sidecar_path)
     ])
 
-    assert gen._delete_media_files(strm_path, "movie.mkv") is True
+    assert gen._delete_media_files(strm_path, "pc1", "movie.mkv") is True
     assert sidecar_path.exists()
     assert db.get_file_by_pickcode("pc2") is not None
 
@@ -499,7 +564,7 @@ def test_sidecar_cleanup_skips_links_and_directories(
     strm_path = tmp_path / "movie.strm"
     linked_path = tmp_path / "movie.srt"
     directory_path = tmp_path / "movie.nfo"
-    strm_path.write_text("old", encoding="utf-8")
+    _write_strm(strm_path, "pc1")
     linked_path.write_text("sub", encoding="utf-8")
     directory_path.mkdir()
     original_is_symlink = Path.is_symlink
@@ -511,7 +576,7 @@ def test_sidecar_cleanup_skips_links_and_directories(
 
     monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
 
-    assert gen._delete_media_files(strm_path, "movie.mkv") is True
+    assert gen._delete_media_files(strm_path, "pc1", "movie.mkv") is True
     assert linked_path.exists()
     assert directory_path.is_dir()
 
@@ -523,15 +588,15 @@ def test_media_cleanup_rejects_path_outside_active_roots(gen, tmp_path):
     outside.write_text("old", encoding="utf-8")
     gen._active_local_roots = [root]
 
-    assert gen._delete_media_files(outside, "movie.mkv") is False
+    assert gen._delete_media_files(outside, "pc1", "movie.mkv") is False
     assert outside.exists()
 
 
 def test_media_cleanup_allows_missing_sidecars(gen, tmp_path):
     strm_path = tmp_path / "movie.strm"
-    strm_path.write_text("old", encoding="utf-8")
+    _write_strm(strm_path, "pc1")
 
-    assert gen._delete_media_files(strm_path, "movie.mkv") is True
+    assert gen._delete_media_files(strm_path, "pc1", "movie.mkv") is True
     assert not strm_path.exists()
 
 

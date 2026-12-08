@@ -54,6 +54,14 @@ def _reset_db(db):
     db.conn.commit()
 
 
+def _write_strm(path, pickcode):
+    path.write_text(
+        "http://127.0.0.1:8100/api/v1/plugin/P115StrmHelper/redirect_url"
+        f"?pickcode={pickcode}",
+        encoding="utf-8",
+    )
+
+
 class TestIncrementalSync:
 
     def test_first_run_fallback(self, gen, db):
@@ -208,7 +216,7 @@ class TestIncrementalSync:
         _reset_db(db)
         gen._cleanup_deleted = True
         sp = tmp_dir / "dead.strm"
-        sp.write_text("dead", encoding="utf-8")
+        _write_strm(sp, "dead001")
         db.batch_add_files([{
             "pickcode": "dead001", "file_name": "dead.mp4", "file_size": 100,
             "file_type": ".mp4", "pan_path": "/test/dead.mp4",
@@ -504,7 +512,7 @@ class TestIncrementalSync:
         ]
         for pc, sha, name in entries:
             p = tmp_dir / f"{pc}.strm"
-            p.write_text("x", encoding="utf-8")
+            _write_strm(p, pc)
             db.batch_add_files([{
                 "pickcode": pc, "file_name": name, "file_size": 100,
                 "file_type": Path(name).suffix, "pan_path": f"/test/{name}",

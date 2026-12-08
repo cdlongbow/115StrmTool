@@ -443,11 +443,14 @@ class StrmGenerator:
                 owners.setdefault(key, set()).add(record["pickcode"])
         return owners
 
-    def _delete_media_files(self, strm_path: Path, file_name: str = "") -> bool:
+    def _delete_media_files(
+        self, strm_path: Path, pickcode: str, file_name: str = ""
+    ) -> bool:
         """
-        删除残留 STRM 及其可明确归属的附属文件
+        复核归属后删除残留 STRM 及其可明确归属的附属文件
 
         :param strm_path (Path): 待删除 STRM 路径
+        :param pickcode (str): 数据库记录对应的 pickcode
         :param file_name (str): 网盘原始媒体文件名
 
         :return bool: STRM 与全部合格附属文件删除成功时为 True
@@ -456,6 +459,12 @@ class StrmGenerator:
             self._assert_local_containment(strm_path)
         except ValueError as e:
             logger.warning("保留越界 STRM 文件 %s: %s", strm_path, e)
+            return False
+        if strm_path.exists() and not _strm_has_pickcode(strm_path, pickcode):
+            note = f"STRM 归属不符，保留本地文件: {strm_path}"
+            logger.warning("%s (expected pickcode=%s)", note, pickcode)
+            if note not in self._sync_notes:
+                self._sync_notes.append(note)
             return False
         try:
             strm_path.unlink()
@@ -982,6 +991,7 @@ class StrmGenerator:
                             continue
                         if self._delete_media_files(
                             Path(record["local_strm_path"]),
+                            record["pickcode"],
                             record.get("file_name", ""),
                         ):
                             db.mark_file_deleted(record["pickcode"])
@@ -1317,6 +1327,7 @@ class StrmGenerator:
                         entry = all_existing[pc]
                         if self._delete_media_files(
                             Path(entry["local_strm_path"]),
+                            entry["pickcode"],
                             entry.get("file_name", ""),
                         ):
                             db.mark_file_deleted(pc)
