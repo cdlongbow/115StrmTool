@@ -44,6 +44,7 @@ def main():
         "--collect-all", "fastapi",
         "--collect-all", "starlette",
         "--collect-all", "uvicorn",
+        "--collect-all", "full_strm_sync",
         "--collect-submodules", "p115client",
         "--noconsole",
         "--noconfirm",

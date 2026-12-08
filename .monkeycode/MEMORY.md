@@ -123,7 +123,7 @@ Agent 在任务执行过程中发现的条目应遵循以下格式：
   - 2026-11-25 八巡待用户决策项：A) 是否跟随升级 p115client 0.0.9.7.8.3（含 python_httpfile 0.0.6.3、换 wheels、3.14 回归）；B) 是否修复附属文件下载未转发 `P115URL.headers`；C) 是否引入目录级改名迁移（侧车文件+空目录清理）与孤儿 STRM 标记确认机制
   - 2026-11-25 八巡决策结果：A、B 已落地——p115client 升级 0.0.9.7.8.3 并同步换 4 个轮包（httpfile 0.0.6.3、http_request 0.1.7.2、dictattr 0.0.5，旧版入 `_obsolete/`）；`_download_aux_file` 改为转发 `P115URL.headers`，新增 `test_aux_download_headers.py` 3 用例；3.11 stub 与 3.14 真实 SDK（实际 wheels）均 292 用例全绿、3.14 逐文件 standalone 全绿
   - 2026-11-25 八巡决策结果（C）：C1/C2a 已落地——增量按 pickcode 识别目录级改名，整目录搬移（含字幕/NFO/剧照等侧车）并清理空父目录；目标已存在、目录内仍有未改名文件、一对多或多对一映射时退回逐文件迁移。增量删除改受 `cleanup_deleted_strm` 控制，关闭时只提示不删除。新增 5 用例，3.11 stub 与 3.14 真实 SDK 全量 297 用例全绿；C2b（失效标记+面板确认）仍暂缓
-  - 2026-11-25 决策（Rust 加速暂不可用）：full_strm_sync 0.1.6 配置与结果契约不兼容（Processor 需 10 字段配置，返回 strm_results/download_results 由调用方写盘），本仓库旧集成会初始化失败并回退纯 Python。处理：UI 开关隐藏、启动固定 `use_rust=False`（config 字段保留），README/架构/接口文档标注暂不可用；恢复需先重写集成再用 cp314 wheel 做非 mock 冒烟。新增 1 个启动强制关闭用例，全量 298 用例（3.11 stub + 3.14 真实 SDK）全绿
+  - 2026-11-25 决策（2026-12-08 已解除）：full_strm_sync 0.1.6 已按 10 字段配置与四类结果契约完成适配；Rust 仅分类媒体，Python 负责 STRM 写盘、附属下载、数据库写入与失败回填。UI 开关已恢复且默认关闭，模块缺失或处理失败自动回退纯 Python；8 个 cp314 wheel 已入 `combined/wheels/`，3.11 stub 548 通过/2 跳过，3.14 真实 cp314 全量 550 通过，SDK/Rust 契约与 `--rust-smoke` 通过
   - 2026-11-25 发版前审查修复：C1 整目录搬迁增加守卫——同轮新增文件写在旧目录、扫描失败根不做整目录搬移（仍逐文件迁移已确认改名）、父子改名目标不一致时放弃父目录整搬；另修正过期 p115client pin 提示、wheels 计数 45→46、README/DEVELOPER_GUIDE 开发安装（逐 wheel 容错）、CHANGELOG 表述。新增 3 用例，全量 301（3.11 stub + 3.14 真实 SDK）全绿；附属文件延后列表的内存观察保留，不阻塞发版
   - 2026-11-27 九巡：DDSRem main 与 feat/p115strmhelper-v3 相对八巡均无新增，基线分别为 `8cc17862` 与 `1098d8d5`；zkmydgth 新增 11 条（最新 `20c8300c`），ConfigBackup v3.5.0/v3.5.1 仅 App 表单与详情布局，TgSignin v1.3.1/v1.3.2 仅详情卡片与 App 表单，均未触及备份凭据边界、签到互斥或调度逻辑，其余为豆瓣/综艺/保种/离线机器人/特效字幕等无关功能面；115-station 与 LitePan 无新增，基线分别为 `d4251d00` 与 `e0e29c0e`；DDSRem Issue 面 #510 为 CloudDrive2 整理改名回滚、#481 为 123 file/list 参数、#505 为八巡已记录的离线下载重试，均不命中本仓库功能面；无可借鉴项与待用户决策项
 
@@ -133,8 +133,8 @@ Agent 在任务执行过程中发现的条目应遵循以下格式：
 - Category: Build Methods
 - Instructions:
   - ci.yml 与 release.yml 的 python-version 已切 `3.14`（20261031 之后生效，下一版 exe 内嵌 CPython 3.14）；沙箱本地仍是 3.11，本地门禁不代表 3.14 行为，最终以 CI 为准
-  - `full_strm_sync` 是唯一不在 PyPI 的依赖，wheels 目录只有 cp312 ABI；已从 requirements.txt 移除该硬锁（否则 pip 解析 3.14 时找不到它直接失败），改由 CI 从 combined/wheels/ 容错安装——release.yml 的安装步已对齐 ci.yml 的 per-wheel OK/SKIP 模式（弃用 check=True）
-  - 3.14 下 Rust 加速缺位属预期降级（exe 走纯 Python 生成路径，与默认 `use_rust=False` 行为一致），恢复条件见 TODO「full_strm_sync 恢复 Rust 加速」
+  - `full_strm_sync` 不在 PyPI，`combined/wheels/` 已同时提供 cp312/cp314 ABI；requirements.txt 保留注释说明，由 CI 按平台安装。`scripts/setup_py314.sh` 会在锁定依赖安装后显式执行 `uv pip install --python <venv>/bin/python --find-links combined/wheels full_strm_sync==0.1.6`
+  - 3.14 下 Rust 加速已可用且默认关闭；启用后 Rust 仅做媒体分类，STRM 写盘与数据库一致性仍由 Python 负责，失败自动回退纯 Python
   - 2026-11-07：GitHub Actions storage 看 artifacts/Packages；public repo 的标准 runner 分钟免费，artifact 仍会吃账户 Actions 存储。发布 exe 已由 softprops/action-gh-release 作为 Release Assets 上传，release.yml 不再用 upload-artifact；未来若需要 workflow artifacts，优先短保留或只在调试分支开启
 
 [2026-11-10 决策与文档同步]
@@ -162,7 +162,7 @@ Agent 在任务执行过程中发现的条目应遵循以下格式：
 - Category: Environment Configuration
 - Instructions:
   - 沙箱重开不会自动装新版 Python：系统 `python3` 只读基础镜像且随重建漂移（已观察到 3.11 与 3.12 两种），会话内自装的 conda/uv 运行时、venv、`pip --break-system-packages` 包在重开后全部丢失，按下方步骤重装即可
-  - 快速就绪（对齐 CI 3.14，含真实 SDK 与门禁工具）：`pip install --break-system-packages -q uv` → `uv python install 3.14` → `uv venv <dir>` → `uv pip install --python <dir>/bin/python -r combined/requirements.txt pytest pytest-asyncio`；uv venv 不含 pip，uv 托管解释器拒绝被直接修改，一律走 `uv pip install --python`；`full_strm_sync` 无 3.14 wheel 属预期 SKIP，桩测试不依赖它
+  - 快速就绪（对齐 CI 3.14，含真实 SDK、Rust 轮包与门禁工具）：直接运行 `bash scripts/setup_py314.sh <venv目录> [--test]`；脚本会安装 uv/CPython 3.14、锁定依赖和 `full_strm_sync==0.1.6` cp314 wheel。uv venv 不含 pip，uv 托管解释器拒绝被直接修改，一律走 `uv pip install --python`
   - **uv venv 目录内没有 `uv` 与 `pip` 二进制**：后续安装必须调用系统 PATH 里的 `uv` 命令并带 `--python <venv>/bin/python`，调用 `<venv>/bin/uv` 会报 not found（2026-11-23 实测踩坑）
   - **配方已固化为一键脚本 `scripts/setup_py314.sh`**：`bash scripts/setup_py314.sh [venv目录] [--test]`，默认 venv `/tmp/opencode/py314-venv`，`--test` 追加全量 pytest；内部对 `uv venv` 加 `--clear` 保证可重复执行（否则已存在 venv 时报错退出）；2026-11-23 实测通过
   - 2026-11-23 实测：沙箱内按此配方完整复现成功——`uv python install 3.14` 下载 cpython 3.14.10 约 14 秒装好，81 个包（含真实 p115client==0.0.9.7.2 / p115cipher==0.0.6 / python-concurrenttools==0.1.9 / call_sleep==0.0.1）安装顺畅，真实 SDK 全量 289 用例全绿；沙箱重置后可直接照此重建 3.14 环境

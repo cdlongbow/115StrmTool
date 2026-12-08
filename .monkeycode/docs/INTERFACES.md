@@ -393,4 +393,4 @@ Emby 扫描到 `.strm` 文件后，读取此 URL 作为媒体源的 Path。
 }
 ```
 
-`use_rust` 为保留字段，当前版本固定为 `false`；Rust 加速适配中，开启不生效，STRM 始终由内置流程生成。
+`use_rust` 控制可选的 `full_strm_sync 0.1.6` 媒体分类加速，默认 `false`。开启后 Rust 返回分类结果，STRM 写盘、附属下载、数据库写入、清理与改名迁移仍由内置 Python 流程完成；模块缺失、初始化失败或批处理异常时自动回退纯 Python。

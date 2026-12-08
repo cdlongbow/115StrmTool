@@ -1,5 +1,5 @@
 """
-冻结 exe 冒烟脚本：启动无托盘实例并校验 Web、API、健康检查与版本后清理进程
+冻结 exe 冒烟脚本：校验 Rust 模块，启动无托盘实例并校验 Web、API、健康检查与版本后清理进程
 """
 import argparse
 import json
@@ -83,6 +83,32 @@ def _check_endpoints(base_url: str, token: str, version: str, timeout: float) ->
     raise TimeoutError(f"Web/API/健康检查/版本冒烟失败: {last_error}")
 
 
+def _check_rust_smoke(exe_path: Path) -> None:
+    """
+    校验冻结 exe 内的 Rust 模块可导入并完成契约调用
+
+    :param exe_path (Path): 被测 exe 路径
+
+    :return None:
+    """
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    result = subprocess.run(
+        [str(exe_path), "--rust-smoke"],
+        cwd=str(exe_path.parent),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        creationflags=creationflags,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            "Rust 冻结 exe 冒烟失败: "
+            f"exit={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+        )
+    if result.stdout.strip():
+        print(result.stdout.strip())
+
+
 def _stop_process(process: subprocess.Popen) -> None:
     """
     终止冒烟进程并确认退出
@@ -113,6 +139,7 @@ def smoke_frozen_exe(exe_path: Path, data_dir: Path, version: str, timeout: floa
 
     :return None:
     """
+    _check_rust_smoke(exe_path)
     data_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["APP_DATA_DIR"] = str(data_dir)

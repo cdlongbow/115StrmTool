@@ -1,3 +1,5 @@
+import json
+import math
 import queue
 import re
 import threading
@@ -174,6 +176,28 @@ def _download_headers_of(download_url: Any) -> Dict[str, str]:
     }
 
 
+def _normalize_rust_size(value: Any) -> Optional[int]:
+    """
+    将网盘文件大小归一化为 Rust 可接受的非负 u64
+
+    :param value (Any): 原始文件大小
+
+    :return Optional: 合法大小，无法解析或越界时返回 None
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number) or number < 0:
+        return None
+    size = int(number)
+    if size > 2**64 - 1:
+        return None
+    return size
+
+
 def _is_strictly_under(path: Path, parent: Path) -> bool:
     """
     判断路径是否为父路径的严格子路径
@@ -312,6 +336,7 @@ class StrmGenerator:
         self._fast_scan = True
         self._sync_notes: List[str] = []
         self._rust_processor = None
+        self._rust_config_key: Optional[tuple] = None
         self._sync_lock = threading.RLock()
         self._active_local_roots: List[Path] = []
 
@@ -335,11 +360,11 @@ class StrmGenerator:
         fast_scan: Optional[bool] = None,
     ):
         if rmt_mediaext:
-            new_ext = {f".{e.strip().lower()}" for e in rmt_mediaext.replace("，", ",").split(",") if e.strip()}
-            if new_ext != self._rmt_mediaext:
-                # 扩展名变化使 Rust 处理器内嵌的旧配置过期，必须重建
-                self._rust_processor = None
-                self._rmt_mediaext = new_ext
+            self._rmt_mediaext = {
+                f".{e.strip().lower()}"
+                for e in rmt_mediaext.replace("，", ",").split(",")
+                if e.strip()
+            }
         if download_mediaext:
             self._download_mediaext = {f".{e.strip().lower()}" for e in download_mediaext.replace("，", ",").split(",") if e.strip()}
         self._auto_download_mediainfo = auto_download_mediainfo
@@ -586,97 +611,180 @@ class StrmGenerator:
             return _iter_files_115(self._client, cid)
 
     def _get_rust_processor(self):
-        if self._rust_processor is not None:
+        config_key = (
+            tuple(sorted(self._rmt_mediaext)),
+            tuple(sorted(self._download_mediaext)),
+            bool(self._auto_download_mediainfo),
+        )
+        if self._rust_processor is not None and self._rust_config_key == config_key:
             return self._rust_processor
+        self._rust_processor = None
+        self._rust_config_key = None
         try:
             from full_strm_sync import Processor
+            from full_strm_sync import __version__ as rust_core_version
 
-            import json
             config_json = json.dumps({
-                "media_extensions": list(self._rmt_mediaext)
+                "pan_transfer_enabled": False,
+                "pan_transfer_paths": [],
+                "auto_download_mediainfo": self._auto_download_mediainfo,
+                "rmt_mediaext_set": sorted(self._rmt_mediaext),
+                "download_mediaext_set": sorted(self._download_mediaext),
+                "strm_generate_blacklist": [],
+                "mediainfo_download_whitelist": [],
+                "mediainfo_download_blacklist": [],
+                "full_sync_min_file_size": 0,
+                "pan_media_dir": "",
             })
             self._rust_processor = Processor(config_json)
-            from full_strm_sync import __version__ as rust_core_version
+            self._rust_config_key = config_key
             logger.info("Rust STRM 加速核心已初始化 v%s", rust_core_version)
             return self._rust_processor
         except ImportError:
             logger.warning("full_strm_sync 不可用，回退到纯 Python 模式")
             self._use_rust = False
             return None
-        except Exception as e:
+        except BaseException as e:
+            if isinstance(e, (KeyboardInterrupt, SystemExit)):
+                raise
             logger.error("初始化 Rust 处理器失败: %s", e)
             self._use_rust = False
             return None
+
+    def _build_rust_item(
+        self,
+        name: str,
+        pan_full_path: str,
+        size: Any,
+        pickcode: str,
+        sha1: str,
+    ) -> Dict[str, Any]:
+        """
+        构造 full_strm_sync 0.1.6 批次输入项
+
+        :param name (str): 文件名
+        :param pan_full_path (str): 网盘完整路径
+        :param size (Any): 原始文件大小
+        :param pickcode (str): 文件 pickcode
+        :param sha1 (str): 文件 SHA1
+
+        :return Dict: Rust 批次输入项
+        """
+        return {
+            "name": name,
+            "path": pan_full_path,
+            "is_dir": False,
+            "size": _normalize_rust_size(size),
+            "pickcode": pickcode,
+            "sha1": sha1,
+        }
 
     def _process_rust_batch(
         self,
         rust_items: List[Dict[str, Any]],
         files_by_pan_path: Dict[str, Tuple[Path, str, bool]],
-    ) -> None:
+    ) -> set:
         """
-        提交 Rust 批处理生成 STRM，失败部分用 Python 逐文件回填
+        提交 Rust 批处理并由 Python 完成 STRM 写盘
 
-        Rust 批处理与 Python 写 STRM 互斥执行，防止双写；处理器不可用、
-        批处理抛异常或单文件被报失败时，统一走 _ensure_strm_file 回填，
-        避免数据库记录指向不存在的 STRM 文件
+        :param rust_items (List): 提交给 Rust 处理器的文件项列表
+        :param files_by_pan_path (Dict): 网盘路径到本地 STRM 路径、pickcode 与强制覆盖标记的映射
 
-        :param rust_items: 提交给 Rust 处理器的文件项列表
-        :param files_by_pan_path: 网盘路径 -> (本地 STRM 路径, pickcode, 是否强制覆盖) 映射
+        :return set: 最终写盘失败的网盘路径集合
         """
         if not rust_items:
-            return
+            return set()
         for strm_path, _, _ in files_by_pan_path.values():
             self._assert_local_containment(strm_path)
         processor = self._get_rust_processor()
         if processor is None:
-            self._backfill_strm_files(files_by_pan_path)
-            return
-        failed_pan_paths: List[str] = []
+            return self._backfill_strm_files(files_by_pan_path)
         try:
-            import json
             results = processor.process_batch(json.dumps(rust_items))
-            rust_strm_count = getattr(results, "strm_results_count", 0) or 0
-            fail_results = getattr(results, "fail_results", []) or []
-            logger.info(
-                "Rust 加速处理完成: STRM=%d, 失败=%d",
-                rust_strm_count, len(fail_results)
-            )
-            for fail_info in fail_results:
-                pan_path = getattr(fail_info, "path_in_pan", "")
-                if pan_path:
-                    failed_pan_paths.append(pan_path)
-                logger.warning(
-                    "Rust STRM 生成失败: path=%s reason=%s",
-                    pan_path or "?",
-                    getattr(fail_info, "reason", "?"),
-                )
-        except Exception as e:
+        except BaseException as e:
+            if isinstance(e, (KeyboardInterrupt, SystemExit)):
+                raise
             logger.error("Rust 批处理失败，回退 Python 逐文件生成: %s", e, exc_info=True)
-            self._backfill_strm_files(files_by_pan_path)
-            return
-        if failed_pan_paths:
-            self._backfill_strm_files(
-                {
-                    p: files_by_pan_path[p]
-                    for p in failed_pan_paths
-                    if p in files_by_pan_path
-                }
+            return self._backfill_strm_files(files_by_pan_path)
+
+        strm_results = getattr(results, "strm_results", []) or []
+        download_results = getattr(results, "download_results", []) or []
+        skip_results = getattr(results, "skip_results", []) or []
+        fail_results = getattr(results, "fail_results", []) or []
+        logger.info(
+            "Rust 加速处理完成: STRM=%d, 下载=%d, 跳过=%d, 失败=%d",
+            len(strm_results),
+            len(download_results),
+            len(skip_results),
+            len(fail_results),
+        )
+        success_paths: set = set()
+        for strm_info in strm_results:
+            pan_path = getattr(strm_info, "path_in_pan", "")
+            target = files_by_pan_path.get(pan_path)
+            if target is None:
+                logger.warning("Rust 返回未知 STRM 路径: %s", pan_path)
+                continue
+            strm_path, pickcode, force = target
+            result_pickcode = getattr(strm_info, "pickcode", "")
+            if result_pickcode and result_pickcode != pickcode:
+                logger.warning(
+                    "Rust STRM pickcode 不一致，使用 Python 映射: path=%s rust=%s python=%s",
+                    pan_path,
+                    result_pickcode,
+                    pickcode,
+                )
+            try:
+                if self._ensure_strm_file(strm_path, pickcode, force=force):
+                    success_paths.add(pan_path)
+                else:
+                    logger.warning("Rust STRM 写盘目标冲突: %s", strm_path)
+            except (OSError, ValueError) as e:
+                logger.warning("Rust STRM 写盘失败 %s: %s", strm_path, e)
+        for fail_info in fail_results:
+            logger.warning(
+                "Rust STRM 生成失败，转 Python 回填: path=%s reason=%s",
+                getattr(fail_info, "path_in_pan", "?"),
+                getattr(fail_info, "reason", "?"),
             )
+        for skip_info in skip_results:
+            logger.info(
+                "Rust 跳过媒体候选，转 Python 回填: path=%s reason=%s",
+                getattr(skip_info, "path_in_pan", "?"),
+                getattr(skip_info, "reason", "?"),
+            )
+        if download_results:
+            logger.warning(
+                "Rust 返回 %d 个附属下载结果，当前继续使用 Python 下载链路",
+                len(download_results),
+            )
+        retry_paths = set(files_by_pan_path) - success_paths
+        return self._backfill_strm_files({
+            path: files_by_pan_path[path]
+            for path in retry_paths
+            if path in files_by_pan_path
+        })
 
     def _backfill_strm_files(
         self, files_by_pan_path: Dict[str, Tuple[Path, str, bool]]
-    ) -> None:
+    ) -> set:
         """
         用 Python 逐文件回填 STRM
 
-        :param files_by_pan_path: 网盘路径 -> (本地 STRM 路径, pickcode, 是否强制覆盖) 映射
+        :param files_by_pan_path (Dict): 网盘路径到本地 STRM 路径、pickcode 与强制覆盖标记的映射
+
+        :return set: 回填失败的网盘路径集合
         """
-        for strm_path, pickcode, force in files_by_pan_path.values():
+        failed: set = set()
+        for pan_path, (strm_path, pickcode, force) in files_by_pan_path.items():
             try:
                 if not self._ensure_strm_file(strm_path, pickcode, force=force):
+                    failed.add(pan_path)
                     logger.warning("回填 STRM 目标冲突，未登记: %s", strm_path)
             except (OSError, ValueError) as e:
+                failed.add(pan_path)
                 logger.warning("回填 STRM 失败 %s: %s", strm_path, e)
+        return failed
 
     def cancel(self):
         self._cancel_flag.set()
@@ -796,14 +904,15 @@ class StrmGenerator:
                                 self._sync_notes.append(note)
                             continue
                         if self._use_rust:
-                            rust_items.append({
-                                "name": name,
-                                "path": pan_full_path,
-                                "is_dir": False,
-                                "size": attr.get("size", 0),
-                                "pickcode": pickcode,
-                                "sha1": attr.get("sha1", ""),
-                            })
+                            rust_items.append(
+                                self._build_rust_item(
+                                    name,
+                                    pan_full_path,
+                                    attr.get("size", 0),
+                                    pickcode,
+                                    attr.get("sha1", ""),
+                                )
+                            )
                         else:
                             if not self._ensure_strm_file(local_strm_path, pickcode):
                                 total_failed += 1
@@ -838,7 +947,16 @@ class StrmGenerator:
                     f["pan_path"]: (Path(f["local_strm_path"]), f["pickcode"], False)
                     for f in all_files
                 }
-                self._process_rust_batch(rust_items, files_by_pan_path)
+                failed_rust_paths = self._process_rust_batch(
+                    rust_items, files_by_pan_path
+                )
+                if failed_rust_paths:
+                    all_files = [
+                        record
+                        for record in all_files
+                        if record["pan_path"] not in failed_rust_paths
+                    ]
+                    total_failed += len(failed_rust_paths)
 
             if all_files:
                 db.batch_add_files(all_files)
@@ -1055,14 +1173,15 @@ class StrmGenerator:
                                     self._sync_notes.append(note)
                                 continue
                             if self._use_rust:
-                                rust_items.append({
-                                    "name": name,
-                                    "path": pan_full_path,
-                                    "is_dir": False,
-                                    "size": attr.get("size", 0),
-                                    "pickcode": pickcode,
-                                    "sha1": sha1,
-                                })
+                                rust_items.append(
+                                    self._build_rust_item(
+                                        name,
+                                        pan_full_path,
+                                        attr.get("size", 0),
+                                        pickcode,
+                                        sha1,
+                                    )
+                                )
                                 files_by_pan_path[pan_full_path] = (
                                     local_strm_path,
                                     pickcode,
@@ -1095,14 +1214,15 @@ class StrmGenerator:
                                     total_failed += 1
                                     continue
                                 if self._use_rust:
-                                    rust_items.append({
-                                        "name": name,
-                                        "path": pan_full_path,
-                                        "is_dir": False,
-                                        "size": attr.get("size", 0),
-                                        "pickcode": pickcode,
-                                        "sha1": sha1,
-                                    })
+                                    rust_items.append(
+                                        self._build_rust_item(
+                                            name,
+                                            pan_full_path,
+                                            attr.get("size", 0),
+                                            pickcode,
+                                            sha1,
+                                        )
+                                    )
                                     files_by_pan_path[pan_full_path] = (
                                         local_strm_path,
                                         pickcode,
@@ -1222,7 +1342,29 @@ class StrmGenerator:
                     self._try_download_aux(*aux_args)
 
             if self._use_rust and rust_items:
-                self._process_rust_batch(rust_items, files_by_pan_path)
+                failed_rust_paths = self._process_rust_batch(
+                    rust_items, files_by_pan_path
+                )
+                if failed_rust_paths:
+                    failed_records = [
+                        record
+                        for record in all_new_files
+                        if record["pan_path"] in failed_rust_paths
+                    ]
+                    failed_new = sum(
+                        1
+                        for record in failed_records
+                        if record["pickcode"] not in all_existing
+                    )
+                    failed_changed = len(failed_records) - failed_new
+                    all_new_files = [
+                        record
+                        for record in all_new_files
+                        if record["pan_path"] not in failed_rust_paths
+                    ]
+                    total_new -= failed_new
+                    total_changed -= failed_changed
+                    total_failed += len(failed_records)
 
             self._set_progress("processing", message="正在写入数据库...")
             if all_new_files:

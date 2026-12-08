@@ -328,6 +328,11 @@ function stopPolling(h) {
         <option value="always">总是 - 覆盖已有文件</option>
       </select>
     </div>
+    <div class="form-group" style="flex-direction:row;align-items:center;gap:8px;flex-wrap:wrap">
+      <input type="checkbox" id="p115_use_rust" style="width:auto">
+      <label for="p115_use_rust" style="margin:0">启用 Rust 加速（实验性）</label>
+      <div class="hint" style="width:100%">使用 full_strm_sync 加速媒体分类；模块不可用或处理失败时自动回退纯 Python，默认关闭</div>
+    </div>
   </div>
   <div class="card">
     <h2>路径映射</h2>
@@ -626,6 +631,7 @@ function loadP115Config(c) {
   document.getElementById('p115_download_mediaext').value = c.download_mediaext || 'srt,ssa,ass,sup,pgs,sub,idx';
   document.getElementById('p115_auto_download_mediainfo').checked = c.auto_download_mediainfo || false;
   document.getElementById('p115_overwrite_mode').value = c.overwrite_mode || 'never';
+  document.getElementById('p115_use_rust').checked = c.use_rust || false;
   document.getElementById('p115_cleanup_deleted_strm').checked = c.cleanup_deleted_strm || false;
   document.getElementById('p115_fast_scan').checked = c.fast_scan !== false;
   p115Paths = (c.paths || []).map(p => ({...p, id: ++_pathMappingSeq}));
@@ -812,7 +818,7 @@ async function saveP115Config() {
     auto_download_mediainfo: document.getElementById('p115_auto_download_mediainfo').checked,
     overwrite_mode: document.getElementById('p115_overwrite_mode').value,
     cleanup_deleted_strm: document.getElementById('p115_cleanup_deleted_strm').checked,
-    use_rust: false,
+    use_rust: document.getElementById('p115_use_rust').checked,
     fast_scan: document.getElementById('p115_fast_scan').checked,
     paths: collectPaths(),
   };

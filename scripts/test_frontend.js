@@ -251,6 +251,24 @@ test("Emby restart button performs a single restart request", async () => {
   assert.deepEqual(urls, ["/admin/api/emby/restart"]);
 });
 
+test("P115 Rust toggle loads and saves", async () => {
+  const bodies = [];
+  const state = makeAppContext({
+    fetchImpl: async (_url, init) => {
+      if (init && init.body) {
+        bodies.push(JSON.parse(init.body));
+      }
+      return response(200, {});
+    },
+  });
+  state.sandbox.loadP115Config({use_rust: true});
+  assert.equal(getElement(state, "p115_use_rust").checked, true);
+  getElement(state, "p115_use_rust").checked = false;
+  await state.sandbox.saveP115Config();
+  await flush();
+  assert.equal(bodies[0].p115.use_rust, false);
+});
+
 test("WebDAV omits an unchanged password and refills the mask after save", async () => {
   const bodies = [];
   const state = makeAppContext({

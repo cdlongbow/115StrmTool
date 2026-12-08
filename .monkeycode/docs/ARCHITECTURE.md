@@ -26,7 +26,7 @@
 - p115client — 115 网盘 SDK
 - p115cipher — RSA 加密/解密与 115 加解密
 - p115pickcode — pickcode 工具
-- full_strm_sync — STRM 生成 Rust 加速（可选；上游 0.1.6 配置与结果契约变更，本仓库适配完成前固定关闭，始终使用内置生成方式）
+- full_strm_sync — 可选 Rust 媒体分类加速（0.1.6 已适配；Python 负责 STRM 写盘、附属下载与数据库写入，默认关闭，失败自动回退纯 Python）
 
 **可选 Windows 集成**
 - pystray — 系统托盘
@@ -65,7 +65,7 @@ MoviePilot-Windows/
 │   │   └── index.html          # 管理控制面板 SPA
 │   ├── requirements.txt        # 依赖清单
 │   ├── conftest.py             # 测试共享替身定义
-│   └── wheels/                 # 46 个锁包 Wheels（发版构建按平台挑选）
+│   └── wheels/                 # 54 个锁包 Wheels（含 cp312/cp314 Rust 轮包，按平台挑选）
 ├── .github/workflows/
 │   └── release.yml             # CI/CD 构建与发布
 └── .monkeycode/docs/           # 项目文档

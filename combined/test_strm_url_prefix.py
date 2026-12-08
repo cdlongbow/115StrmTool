@@ -77,7 +77,7 @@ class TestLaunchSyncGuard:
         assert resp["status"] == "error"
         assert "未配置" in resp["message"]
 
-    def test_launch_forces_use_rust_off(self):
+    def test_launch_passes_use_rust_config(self):
         with patch.dict("sys.modules", {
             **stub_modules(API_HEAVY_DEPS),
             **stub_modules(DB_HEAVY_DEPS),
@@ -114,7 +114,7 @@ class TestLaunchSyncGuard:
                 resp = api_routes._launch_sync("full")
         assert resp["status"] == "started"
         kwargs = gen.set_config.call_args.kwargs
-        assert kwargs["use_rust"] is False
+        assert kwargs["use_rust"] is True
         assert kwargs["fast_scan"] is True
         assert started["name"] == "sync-full"
 

@@ -77,6 +77,7 @@ python build_exe.py
 | `p115.same_playback` | `false` | 多端播放开关（并发播放时复制副本换取独立播放地址） |
 | `p115.same_playback_dir` | `/多端播放` | 多端播放副本存放的网盘目录 |
 | `p115.fast_scan` | `true` | 快速整树扫描开关（递归整树端点不可用时自动回退逐目录遍历） |
+| `p115.use_rust` | `false` | 可选 Rust 媒体分类加速（0.1.6 已适配，失败自动回退纯 Python） |
 
 配置每次写盘后自动生成滚动快照（程序目录 `config_backups/`，保留最近 10 份、同一小时内去重）；管理面板"导出配置"按钮可下载当前配置文件（Cookie 保持 `#ENC#` 密文）。
 
@@ -107,14 +108,14 @@ python build_exe.py
 | 工具 | 命令 | 目的 |
 |------|------|------|
 | 静态检查 | `ruff check .`（仓库根目录） | 未定义名、未用导入、语法错误（规则集见根目录 `ruff.toml`，仅 F + E9） |
-| 单元测试 | `cd combined && python -m pytest -q` | 全量回归验证（542 个） |
+| 单元测试 | `cd combined && python -m pytest -q` | 全量回归验证（550 个） |
 | 覆盖率门禁 | `cd combined && python -m pytest --cov=. --cov-config=.coveragerc --cov-report=json:coverage.json && python ../scripts/check_coverage.py coverage.json` | 生产代码总覆盖率与关键模块阈值 |
 | 真实 SDK 契约 | `python scripts/smoke_sdk_contract.py` | 校验锁包安装后的关键符号与调用签名 |
 | 前端行为 | `python scripts/check_inline_js.py combined/web/index.html && node scripts/test_frontend.js` | 内联脚本语法与管理面板交互回归 |
 | Python 语法检查 | `python3 -c "import ast; ast.parse(open('combined/*.py').read())"` | 语法验证 |
 | 导入检查 | `python3 -c "import sys; sys.path.insert(0, 'combined'); import <module>"` | 模块导入验证 |
 
-测试说明：日常 CI（`.github/workflows/ci.yml`）在 Python 3.12 与 3.14 矩阵上运行哈希锁定依赖安装、`pip check`、真实 SDK 契约、Ruff、Node 前端行为测试、覆盖率门禁、全量 pytest 和每个测试文件独立进程执行。发版流水线在 Windows 上重复关键门禁，冻结 exe 冒烟通过后上传 exe、SHA-256 校验文件和依赖清单，失败时保留诊断产物。测试的重量级依赖替身统一定义在 `combined/conftest.py`，仅替换确实缺失的模块，已安装或已导入的真实模块保持不变。需要真实 SDK 时执行 `bash scripts/setup_py314.sh /tmp/opencode/py314-venv --test`，脚本会按哈希安装 `combined/requirements-dev.lock` 并校验解释器版本与依赖一致性。`full_strm_sync` 上游已提供 cp314 ABI wheel，但 0.1.6 的配置与结果契约已变更；本仓库完成适配前固定使用纯 Python 生成路径。恢复 Rust 加速需先重写 10 字段配置与结果写盘集成，再用真实 cp314 wheel 做非 mock 冒烟。
+测试说明：日常 CI（`.github/workflows/ci.yml`）在 Python 3.12 与 3.14 矩阵上运行哈希锁定依赖安装、`pip check`、真实 SDK 与 Rust 契约、Ruff、Node 前端行为测试、覆盖率门禁、全量 pytest 和每个测试文件独立进程执行。发版流水线在 Windows 上重复关键门禁，冻结 exe 冒烟通过后上传 exe、SHA-256 校验文件和依赖清单，失败时保留诊断产物。测试的重量级依赖替身统一定义在 `combined/conftest.py`，仅替换确实缺失的模块，已安装或已导入的真实模块保持不变。需要真实 SDK 与 Rust 轮包时执行 `bash scripts/setup_py314.sh /tmp/opencode/py314-venv --test`，脚本会按哈希安装 `combined/requirements-dev.lock`，再从 `combined/wheels/` 安装 cp314 `full_strm_sync==0.1.6` 并校验解释器版本与依赖一致性。Rust 加速默认关闭；启用后 Rust 仅做媒体分类，STRM 写盘、附属下载与数据库写入仍由 Python 完成。
 
 ### 依赖自动升级
 

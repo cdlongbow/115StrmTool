@@ -67,7 +67,7 @@ jobs:
       - name: Check Windows tray dependency
         run: python -c "import importlib.metadata, pystray; print(importlib.metadata.version('pystray'))"
 
-      - name: Check real SDK contract
+      - name: Check real SDK and Rust contract
         run: python scripts/smoke_sdk_contract.py
 
       - name: Check inline JavaScript syntax

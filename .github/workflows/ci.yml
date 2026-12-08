@@ -35,7 +35,7 @@ jobs:
       - name: Check dependency consistency
         run: python -m pip check
 
-      - name: Check real SDK contract
+      - name: Check real SDK and Rust contract
         run: python scripts/smoke_sdk_contract.py
 
       - name: Check inline JavaScript syntax

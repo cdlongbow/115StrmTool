@@ -515,10 +515,49 @@ def _run_admin():
     ADMIN_SERVER.run()
 
 
+def _run_rust_smoke() -> None:
+    """
+    执行冻结 exe 内的 Rust 模块契约冒烟
+
+    :return None:
+    """
+    import json
+    from full_strm_sync import Processor, __version__
+
+    config = {
+        "pan_transfer_enabled": False,
+        "pan_transfer_paths": [],
+        "auto_download_mediainfo": False,
+        "rmt_mediaext_set": [".mkv"],
+        "download_mediaext_set": [],
+        "strm_generate_blacklist": [],
+        "mediainfo_download_whitelist": [],
+        "mediainfo_download_blacklist": [],
+        "full_sync_min_file_size": 0,
+        "pan_media_dir": "",
+    }
+    item = {
+        "name": "smoke.mkv",
+        "path": "/media/smoke.mkv",
+        "is_dir": False,
+        "size": 1,
+        "pickcode": "a" * 17,
+        "sha1": "smoke",
+    }
+    results = Processor(json.dumps(config)).process_batch(json.dumps([item]))
+    if len(results.strm_results) != 1:
+        raise RuntimeError("Rust smoke failed: strm result missing")
+    print(f"Rust smoke OK: full_strm_sync={__version__}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="115网盘STRM生成与302工具")
     parser.add_argument("--no-tray", action="store_true", help="以控制台模式运行（不启动托盘）")
+    parser.add_argument("--rust-smoke", action="store_true", help="验证 Rust 加速模块后退出")
     args = parser.parse_args()
+    if args.rust_smoke:
+        _run_rust_smoke()
+        return
 
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)

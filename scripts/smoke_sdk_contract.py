@@ -1,7 +1,8 @@
 """
-真实 115 SDK 契约冒烟：验证仓库锁包安装后的关键符号与调用签名
+真实 115 SDK 与 Rust 契约冒烟：验证仓库锁包安装后的关键符号、调用签名与批次结果
 """
 import inspect
+import json
 import sys
 from importlib import import_module
 from pathlib import Path
@@ -27,6 +28,71 @@ def _real_module(name: str) -> ModuleType:
     return module
 
 
+def _check_rust_contract() -> None:
+    """
+    校验真实 full_strm_sync 0.1.6 配置、批次与结果契约
+
+    :return None:
+    """
+    rust = _real_module("full_strm_sync")
+    version = getattr(rust, "__version__", "unknown")
+    if version != "0.1.6":
+        raise RuntimeError(f"full_strm_sync 版本不符: {version}")
+    config = {
+        "pan_transfer_enabled": False,
+        "pan_transfer_paths": [],
+        "auto_download_mediainfo": True,
+        "rmt_mediaext_set": [".mkv"],
+        "download_mediaext_set": [".srt"],
+        "strm_generate_blacklist": [],
+        "mediainfo_download_whitelist": [],
+        "mediainfo_download_blacklist": [],
+        "full_sync_min_file_size": 0,
+        "pan_media_dir": "/media",
+    }
+    processor = rust.Processor(json.dumps(config))
+    items = [
+        {
+            "name": "movie.mkv",
+            "path": "/media/movie.mkv",
+            "is_dir": False,
+            "size": 100,
+            "pickcode": "a" * 17,
+            "sha1": "sha-media",
+        },
+        {
+            "name": "movie.zh.srt",
+            "path": "/media/movie.zh.srt",
+            "is_dir": False,
+            "size": 10,
+            "pickcode": "b" * 17,
+            "sha1": "sha-subtitle",
+        },
+    ]
+    results = processor.process_batch(json.dumps(items))
+    if len(results.strm_results) != 1:
+        raise RuntimeError("Rust 媒体分类结果数量不符")
+    if len(results.download_results) != 1:
+        raise RuntimeError("Rust 附属分类结果数量不符")
+    if results.strm_results[0].path_in_pan != "/media/movie.mkv":
+        raise RuntimeError("Rust 媒体结果路径不符")
+    if results.download_results[0].path_in_pan != "/media/movie.zh.srt":
+        raise RuntimeError("Rust 附属结果路径不符")
+    try:
+        rust.Processor("{}")
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError("Rust 未拒绝缺失必填字段的配置")
+    try:
+        processor.process_batch("not-json")
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError("Rust 未拒绝非法批次 JSON")
+    print(f"Rust contract OK: full_strm_sync={version}")
+
+
 def main() -> int:
     """
     执行 SDK 契约检查
@@ -36,6 +102,7 @@ def main() -> int:
     p115client = _real_module("p115client")
     _real_module("p115cipher")
     _real_module("p115pickcode")
+    _check_rust_contract()
 
     iter_files = _real_module("p115client.tool.iterdir").iter_files
     if "with_path" not in inspect.signature(iter_files).parameters:

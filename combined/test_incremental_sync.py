@@ -1,9 +1,12 @@
 """
 增量同步模拟测试：覆盖所有逻辑分支
 """
+import json
+import sys
 import tempfile
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -680,16 +683,38 @@ class TestSyncLockAndSingleton:
         assert g2._url_prefix == "http://a", "传入空前缀时保留现有前缀"
 
 
-class _FakeRustResults:
-    def __init__(self, count=0, failures=None):
-        self.strm_results_count = count
-        self.fail_results = failures or []
+class _FakeStrmInfo:
+    def __init__(self, path, pickcode):
+        self.path_in_pan = path
+        self.pickcode = pickcode
+        self.original_file_name = Path(path).name
+
+
+class _FakeDownloadInfo:
+    def __init__(self, path, pickcode):
+        self.path_in_pan = path
+        self.pickcode = pickcode
+        self.sha1 = "sha"
+
+
+class _FakeSkipInfo:
+    def __init__(self, path, reason="mock skip"):
+        self.path_in_pan = path
+        self.reason = reason
 
 
 class _FakeFailInfo:
     def __init__(self, path, reason="mock fail"):
         self.path_in_pan = path
         self.reason = reason
+
+
+class _FakeRustResults:
+    def __init__(self, strm=None, downloads=None, skips=None, failures=None):
+        self.strm_results = strm or []
+        self.download_results = downloads or []
+        self.skip_results = skips or []
+        self.fail_results = failures or []
 
 
 class TestRustAccelerated:
@@ -706,64 +731,156 @@ class TestRustAccelerated:
         gen.set_config(use_rust=False)
         assert gen._use_rust is False
 
+    def test_get_rust_processor_uses_full_config_and_rebuilds(self, gen, monkeypatch):
+        created = []
+
+        class FakeProcessor:
+            def __init__(self, config_json):
+                created.append(json.loads(config_json))
+
+        monkeypatch.setitem(
+            sys.modules,
+            "full_strm_sync",
+            SimpleNamespace(Processor=FakeProcessor, __version__="0.1.6"),
+        )
+        gen._use_rust = True
+        first = gen._get_rust_processor()
+        assert set(created[0]) == {
+            "pan_transfer_enabled",
+            "pan_transfer_paths",
+            "auto_download_mediainfo",
+            "rmt_mediaext_set",
+            "download_mediaext_set",
+            "strm_generate_blacklist",
+            "mediainfo_download_whitelist",
+            "mediainfo_download_blacklist",
+            "full_sync_min_file_size",
+            "pan_media_dir",
+        }
+        assert gen._get_rust_processor() is first
+        gen.set_config(download_mediaext="ass")
+        second = gen._get_rust_processor()
+        assert second is not first
+        assert created[1]["download_mediaext_set"] == [".ass"]
+
+    def test_build_rust_item_normalizes_size(self, gen):
+        item = gen._build_rust_item("x.mkv", "/p/x.mkv", "12.9", "a" * 17, "sha")
+        assert item["size"] == 12
+        assert gen._build_rust_item("x.mkv", "/p/x.mkv", -1, "a" * 17, "sha")["size"] is None
+        assert gen._build_rust_item("x.mkv", "/p/x.mkv", "bad", "a" * 17, "sha")["size"] is None
+
     def test_process_rust_batch_backfills_when_processor_missing(self, gen):
         sp = tmp_dir / "rust_a" / "x.strm"
         gen._use_rust = True
         gen._get_rust_processor = MagicMock(return_value=None)
-        gen._process_rust_batch(
-            [{"path": "/p/x.mp4", "pickcode": "pcx"}],
-            {"/p/x.mp4": (sp, "pcx", False)},
+        failed = gen._process_rust_batch(
+            [{"path": "/p/x.mp4", "pickcode": "a" * 17}],
+            {"/p/x.mp4": (sp, "a" * 17, False)},
         )
+        assert failed == set()
         assert sp.exists(), "处理器不可用时应由 Python 回填 STRM"
-        assert "pickcode=pcx" in sp.read_text(encoding="utf-8")
+        assert "pickcode=" + "a" * 17 in sp.read_text(encoding="utf-8")
 
     def test_process_rust_batch_backfills_on_exception(self, gen):
         sp = tmp_dir / "rust_b" / "y.strm"
         fake = MagicMock()
         fake.process_batch.side_effect = RuntimeError("boom")
         self._mock_processor(gen, fake)
-        gen._process_rust_batch(
-            [{"path": "/p/y.mp4", "pickcode": "pcy"}],
-            {"/p/y.mp4": (sp, "pcy", False)},
+        failed = gen._process_rust_batch(
+            [{"path": "/p/y.mp4", "pickcode": "b" * 17}],
+            {"/p/y.mp4": (sp, "b" * 17, False)},
         )
+        assert failed == set()
         assert sp.exists(), "批处理异常时应由 Python 回填全部 STRM"
 
-    def test_process_rust_batch_partial_fail_backfills_only_failed(self, gen):
-        ok_sp = tmp_dir / "rust_c" / "ok.strm"
-        fail_sp = tmp_dir / "rust_c" / "fail.strm"
+    def test_process_rust_batch_writes_success_results(self, gen):
+        sp = tmp_dir / "rust_c" / "ok.strm"
         fake = MagicMock()
         fake.process_batch.return_value = _FakeRustResults(
-            count=1, failures=[_FakeFailInfo("/p/fail.mp4")]
+            strm=[_FakeStrmInfo("/p/ok.mp4", "c" * 17)]
         )
         self._mock_processor(gen, fake)
-        gen._process_rust_batch(
+        failed = gen._process_rust_batch(
+            [{"path": "/p/ok.mp4", "pickcode": "c" * 17}],
+            {"/p/ok.mp4": (sp, "c" * 17, False)},
+        )
+        assert failed == set()
+        assert sp.exists(), "Rust 成功结果应由 Python 写入 STRM"
+
+    def test_process_rust_batch_partial_fail_backfills_only_failed(self, gen):
+        ok_sp = tmp_dir / "rust_d" / "ok.strm"
+        fail_sp = tmp_dir / "rust_d" / "fail.strm"
+        fake = MagicMock()
+        fake.process_batch.return_value = _FakeRustResults(
+            strm=[_FakeStrmInfo("/p/ok.mp4", "d" * 17)],
+            failures=[_FakeFailInfo("/p/fail.mp4")],
+        )
+        self._mock_processor(gen, fake)
+        failed = gen._process_rust_batch(
             [
-                {"path": "/p/ok.mp4", "pickcode": "pcok"},
-                {"path": "/p/fail.mp4", "pickcode": "pcfail"},
+                {"path": "/p/ok.mp4", "pickcode": "d" * 17},
+                {"path": "/p/fail.mp4", "pickcode": "e" * 17},
             ],
             {
-                "/p/ok.mp4": (ok_sp, "pcok", False),
-                "/p/fail.mp4": (fail_sp, "pcfail", False),
+                "/p/ok.mp4": (ok_sp, "d" * 17, False),
+                "/p/fail.mp4": (fail_sp, "e" * 17, False),
             },
         )
-        assert not ok_sp.exists(), "Rust 成功的文件不应由 Python 重写"
+        assert failed == set()
+        assert ok_sp.exists()
         assert fail_sp.exists(), "Rust 报失败的文件应由 Python 回填"
 
-    def test_full_sync_rust_skips_python_write(self, gen, db):
+    def test_process_rust_batch_skip_backfills(self, gen):
+        sp = tmp_dir / "rust_e" / "skip.strm"
+        fake = MagicMock()
+        fake.process_batch.return_value = _FakeRustResults(
+            skips=[_FakeSkipInfo("/p/skip.mp4")]
+        )
+        self._mock_processor(gen, fake)
+        failed = gen._process_rust_batch(
+            [{"path": "/p/skip.mp4", "pickcode": "f" * 17}],
+            {"/p/skip.mp4": (sp, "f" * 17, False)},
+        )
+        assert failed == set()
+        assert sp.exists()
+
+    def test_full_sync_rust_writes_strm_and_database(self, gen, db):
         _reset_db(db)
         fake = MagicMock()
-        fake.process_batch.return_value = _FakeRustResults(count=1)
+        fake.process_batch.return_value = _FakeRustResults(
+            strm=[_FakeStrmInfo("/test/rust.mp4", "rst001aaaaaaaaaaaa")]
+        )
         self._mock_processor(gen, fake)
         import strm_generator as sg
         sg._iter_files_115 = _build_fake_iter_files([
-            {"name": "rust.mp4", "is_dir": False, "pickcode": "rst001",
-             "pick_code": "rst001", "sha1": "sha_r1", "id": 1, "parent_id": 0,
+            {"name": "rust.mp4", "is_dir": False, "pickcode": "rst001aaaaaaaaaaaa",
+             "pick_code": "rst001aaaaaaaaaaaa", "sha1": "sha_r1", "id": 1, "parent_id": 0,
              "size": 100, "path": "/test/rust.mp4"},
         ])
         r = gen.full_sync([{"from": "/test", "to": str(tmp_dir)}])
         assert r["new"] == 1, f"r={r}"
         fake.process_batch.assert_called_once()
-        assert not (tmp_dir / "rust.strm").exists(), "Rust 模式下 Python 不应写 STRM"
+        assert (tmp_dir / "rust.strm").exists()
+        assert db.get_file_by_pickcode("rst001aaaaaaaaaaaa") is not None
+
+    def test_full_sync_rust_write_failure_skips_database(self, gen, db, monkeypatch):
+        _reset_db(db)
+        fake = MagicMock()
+        fake.process_batch.return_value = _FakeRustResults(
+            strm=[_FakeStrmInfo("/test/fail.mp4", "fail001aaaaaaaaa")]
+        )
+        self._mock_processor(gen, fake)
+        monkeypatch.setattr(gen, "_ensure_strm_file", MagicMock(return_value=False))
+        import strm_generator as sg
+        sg._iter_files_115 = _build_fake_iter_files([
+            {"name": "fail.mp4", "is_dir": False, "pickcode": "fail001aaaaaaaaa",
+             "pick_code": "fail001aaaaaaaaa", "sha1": "sha_f1", "id": 1, "parent_id": 0,
+             "size": 100, "path": "/test/fail.mp4"},
+        ])
+        r = gen.full_sync([{"from": "/test", "to": str(tmp_dir)}])
+        assert r["new"] == 0
+        assert r["failed"] == 1
+        assert db.get_file_by_pickcode("fail001aaaaaaaaa") is None
 
     def test_full_sync_rust_exception_backfills(self, gen, db):
         _reset_db(db)
@@ -772,14 +889,14 @@ class TestRustAccelerated:
         self._mock_processor(gen, fake)
         import strm_generator as sg
         sg._iter_files_115 = _build_fake_iter_files([
-            {"name": "fall.mp4", "is_dir": False, "pickcode": "fbk001",
-             "pick_code": "fbk001", "sha1": "sha_f1", "id": 1, "parent_id": 0,
+            {"name": "fall.mp4", "is_dir": False, "pickcode": "fbk001aaaaaaaaaaa",
+             "pick_code": "fbk001aaaaaaaaaaa", "sha1": "sha_f1", "id": 1, "parent_id": 0,
              "size": 100, "path": "/test/fall.mp4"},
         ])
         gen.full_sync([{"from": "/test", "to": str(tmp_dir)}])
         sp = tmp_dir / "fall.strm"
         assert sp.exists(), "Rust 批处理失败时应回填全部 STRM，防止 DB 与磁盘不一致"
-        assert "pickcode=fbk001" in sp.read_text(encoding="utf-8")
+        assert "pickcode=fbk001aaaaaaaaaaa" in sp.read_text(encoding="utf-8")
 
     def test_incremental_sync_rust_exception_backfills(self, gen, db):
         _reset_db(db)
@@ -788,10 +905,87 @@ class TestRustAccelerated:
         self._mock_processor(gen, fake)
         import strm_generator as sg
         sg._iter_files_115 = _build_fake_iter_files([
-            {"name": "inc_new.mkv", "is_dir": False, "pickcode": "inc001",
-             "pick_code": "inc001", "sha1": "sha_i1", "id": 2, "parent_id": 0,
+            {"name": "inc_new.mkv", "is_dir": False, "pickcode": "inc001aaaaaaaaaaa",
+             "pick_code": "inc001aaaaaaaaaaa", "sha1": "sha_i1", "id": 2, "parent_id": 0,
              "size": 200, "path": "/test/inc_new.mkv"},
         ])
         r = gen.incremental_sync([{"from": "/test", "to": str(tmp_dir)}])
         assert r["new"] == 1, f"r={r}"
         assert (tmp_dir / "inc_new.strm").exists(), "增量同步 Rust 失败时应回填 STRM"
+
+    def test_incremental_rust_cancel_still_writes_scanned_candidate(self, gen, db):
+        _reset_db(db)
+        pickcode = "d" * 17
+        fake = MagicMock()
+        fake.process_batch.return_value = _FakeRustResults(
+            strm=[_FakeStrmInfo("/test/cancel.mkv", pickcode)]
+        )
+        self._mock_processor(gen, fake)
+        import strm_generator as sg
+
+        def cancel_after_item(*args, **kwargs):
+            yield {"name": "cancel.mkv", "is_dir": False, "pickcode": pickcode,
+                   "pick_code": pickcode, "sha1": "sha_cancel", "id": 1, "parent_id": 0,
+                   "size": 100, "path": "/test/cancel.mkv"}
+            gen.cancel()
+
+        sg._iter_files_115 = cancel_after_item
+        result = gen.incremental_sync([{"from": "/test", "to": str(tmp_dir)}])
+        assert result["cancelled"] is True
+        assert result["new"] == 1
+        assert (tmp_dir / "cancel.strm").exists()
+        assert db.get_file_by_pickcode(pickcode) is not None
+
+    def test_real_rust_processor_full_sync(self, gen, db):
+        pytest.importorskip("full_strm_sync")
+        _reset_db(db)
+        gen._use_rust = True
+        gen._rust_processor = None
+        root = tmp_dir / "real_rust_full"
+        pickcode = "a" * 17
+        import strm_generator as sg
+        sg._iter_files_115 = _build_fake_iter_files([
+            {"name": "real.mkv", "is_dir": False, "pickcode": pickcode,
+             "pick_code": pickcode, "sha1": "sha_real", "id": 1, "parent_id": 0,
+             "size": 100, "path": "/test/real.mkv"},
+        ])
+        result = gen.full_sync([{"from": "/test", "to": str(root)}])
+        assert result["new"] == 1
+        assert (root / "real.strm").exists()
+        assert db.get_file_by_pickcode(pickcode) is not None
+
+    def test_real_rust_processor_incremental_sync(self, gen, db):
+        pytest.importorskip("full_strm_sync")
+        _reset_db(db)
+        gen._use_rust = True
+        gen._rust_processor = None
+        root = tmp_dir / "real_rust_incremental"
+        root.mkdir(parents=True, exist_ok=True)
+        old_pickcode = "b" * 17
+        new_pickcode = "c" * 17
+        old_path = root / "old.strm"
+        old_path.write_text("old", encoding="utf-8")
+        db.batch_add_files([{
+            "pickcode": old_pickcode,
+            "file_name": "old.mkv",
+            "file_size": 100,
+            "file_type": ".mkv",
+            "pan_path": "/test/old.mkv",
+            "local_strm_path": str(old_path),
+            "sha1": "sha_old",
+            "parent_id": "/test",
+        }])
+        import strm_generator as sg
+        sg._iter_files_115 = _build_fake_iter_files([
+            {"name": "old.mkv", "is_dir": False, "pickcode": old_pickcode,
+             "pick_code": old_pickcode, "sha1": "sha_old", "id": 1, "parent_id": 0,
+             "size": 100, "path": "/test/old.mkv"},
+            {"name": "new.mkv", "is_dir": False, "pickcode": new_pickcode,
+             "pick_code": new_pickcode, "sha1": "sha_new", "id": 2, "parent_id": 0,
+             "size": 200, "path": "/test/new.mkv"},
+        ])
+        result = gen.incremental_sync([{"from": "/test", "to": str(root)}])
+        assert result["new"] == 1
+        assert result["unchanged"] == 1
+        assert (root / "new.strm").exists()
+        assert db.get_file_by_pickcode(new_pickcode) is not None
