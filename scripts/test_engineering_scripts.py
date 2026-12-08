@@ -575,6 +575,19 @@ def test_release_requires_completed_successful_ci_for_same_commit() -> None:
     assert '$_.headSha -eq $env:GITHUB_SHA' in release
 
 
+def test_release_diagnostics_exclude_executable_and_expire_quickly() -> None:
+    """
+    发布诊断包应排除可执行文件并在短期后自动过期
+    """
+    release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    diagnostics = release.split("- name: Upload release diagnostics", 1)[1]
+
+    assert "if: failure()" in diagnostics
+    assert "\n            combined/dist/\n" not in diagnostics
+    assert "combined/dist/dependencies.txt" in diagnostics
+    assert "retention-days: 3" in diagnostics
+
+
 def test_workflow_actions_are_pinned_to_full_commit_sha() -> None:
     """
     第三方 Action 应固定完整 commit SHA

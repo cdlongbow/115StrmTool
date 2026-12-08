@@ -199,8 +199,10 @@ jobs:
         with:
           name: release-diagnostics-${{ github.ref_name }}
           path: |
-            combined/dist/
             combined/logs/
+            combined/build/**/warn-*.txt
+            combined/build/**/xref-*.html
+            combined/dist/dependencies.txt
             ${{ runner.temp }}/strm-exe-smoke/logs/
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 3
