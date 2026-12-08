@@ -28,7 +28,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $runs = gh run list --workflow ci.yml --commit $env:GITHUB_SHA --limit 100 --json status,conclusion,headSha
+          $runs = @(gh run list --workflow ci.yml --commit $env:GITHUB_SHA --limit 100 --json status,conclusion,headSha | ConvertFrom-Json)
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $success = $runs | Where-Object {
             $_.status -eq "completed" -and $_.conclusion -eq "success" -and $_.headSha -eq $env:GITHUB_SHA
