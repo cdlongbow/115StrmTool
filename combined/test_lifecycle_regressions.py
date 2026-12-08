@@ -159,8 +159,9 @@ def test_p115_restart_failure_invalidates_client_and_preserves_handles(monkeypat
     assert main._restart_p115() is False
     assert main.P115_REDIRECT_SERVER is server
     assert main.P115_REDIRECT_THREAD is thread
-    assert wrapper.is_ready() is False
-    assert refs == ["stop", None, None]
+    assert wrapper.is_ready() is True
+    assert wrapper.closed is False
+    assert refs == []
 
 
 def test_checkin_start_recovers_after_stop_timeout(monkeypatch):

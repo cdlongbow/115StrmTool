@@ -58,20 +58,23 @@ Emby 客户端 → 反向代理 (:8097) → Emby 服务器 (:8096)
 ## 开发
 
 ```bash
-# 在仓库根目录安装平台兼容的锁包
+# 在仓库根目录校验 vendored wheel 的 SHA-256 与锁文件一致性
 python scripts/install_local_wheels.py combined/wheels
 
 # 安装带哈希锁定的运行时、测试与构建依赖
 python -m pip install --require-hashes --find-links combined/wheels -r combined/requirements-dev.lock
+
+# 安装带哈希锁定的 Rust 加速轮包
+python -m pip install --require-hashes --find-links combined/wheels -r combined/requirements-rust.lock
 
 cd combined
 python main.py              # 控制台模式
 python main.py --no-tray    # Windows 强制控制台模式（无系统托盘）
 ```
 
-`combined/wheels/` 是发布构建使用的锁包快照（含平台专用 wheel，不能整目录直接安装）；发版流水线会自动按平台挑选安装。
+`combined/wheels/` 是发布构建使用的 53 个锁包快照（含平台专用 wheel，不能整目录直接安装）；`SHA256SUMS` 与哈希锁共同约束内容，发版流水线会先校验再按平台安装。
 
-运行单元测试（584 个用例，需 Python 3.12+ 环境）：
+运行单元测试（628 个用例，需 Python 3.12+ 环境）：
 
 ```bash
 cd combined

@@ -6,6 +6,7 @@
 import asyncio
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -141,3 +142,70 @@ def test_cold_start_same_ua_keeps_singleflight():
     service._client.copy_pickcode.assert_not_called()
     assert service._client.get_download_url_with_ua.call_count == 1
     assert service._inflight_sessions == {}
+
+
+def test_p115_start_failure_preserves_handles_and_client(monkeypatch):
+    import api_routes
+    import app_ver
+    import checkin_scheduler
+    import main
+    import p115_client_wrapper
+    import redirect_service
+
+    client = MagicMock()
+    service = MagicMock()
+    server = SimpleNamespace(should_exit=False, run=lambda: None)
+
+    class _Thread:
+        def __init__(self, target, daemon=None):
+            self.target = target
+            self.daemon = daemon
+
+        def start(self):
+            return None
+
+        def is_alive(self):
+            return True
+
+    statuses = []
+    teardown = MagicMock()
+    monkeypatch.setattr(main, "P115_REDIRECT_SERVER", None)
+    monkeypatch.setattr(main, "P115_REDIRECT_THREAD", None)
+    monkeypatch.setattr(main, "P115_REDIRECT_SERVICE", None)
+    monkeypatch.setattr(main, "P115_CLIENT_WRAPPER", None)
+    monkeypatch.setattr(
+        main.config_manager,
+        "get",
+        lambda: {
+            "p115": {
+                "enabled": True,
+                "cookie": "cookie",
+                "redirect_host": "127.0.0.1",
+                "redirect_port": 3333,
+            }
+        },
+    )
+    monkeypatch.setattr(main, "_port_in_use", lambda *args: False)
+    monkeypatch.setattr(main, "Config", lambda **kwargs: SimpleNamespace())
+    monkeypatch.setattr(main, "Server", lambda config: server)
+    monkeypatch.setattr(main, "threading", SimpleNamespace(Thread=_Thread))
+    monkeypatch.setattr(main, "_wait_for_server_started", lambda *args: False)
+    monkeypatch.setattr(main, "_stop_server", lambda *args: False)
+    monkeypatch.setattr(main, "_teardown_p115_client", teardown)
+    monkeypatch.setattr(main, "set_p115_status", statuses.append)
+    monkeypatch.setattr(main, "set_p115_client_ref", lambda value: None)
+    monkeypatch.setattr(p115_client_wrapper, "P115ClientWrapper", lambda cookie: client)
+    monkeypatch.setattr(redirect_service, "RedirectService", lambda value: service)
+    monkeypatch.setattr(api_routes, "set_client", lambda value: None)
+    monkeypatch.setattr(app_ver, "apply_app_ver_patch", lambda: None)
+    monkeypatch.setattr(checkin_scheduler.checkin_scheduler, "set_client", lambda value: None)
+    monkeypatch.setattr(checkin_scheduler.checkin_scheduler, "start", lambda: None)
+
+    assert main._start_p115() is False
+    assert main.P115_REDIRECT_SERVER is server
+    assert isinstance(main.P115_REDIRECT_THREAD, _Thread)
+    assert main.P115_REDIRECT_SERVICE is service
+    assert main.P115_CLIENT_WRAPPER is client
+    assert statuses == [False]
+    teardown.assert_not_called()
+    service.close.assert_not_called()

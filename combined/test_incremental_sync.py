@@ -51,6 +51,7 @@ def gen(db):
 def _reset_db(db):
     db.conn.execute("DELETE FROM files")
     db.conn.execute("DELETE FROM sync_history")
+    db.clear_all_empty_cleanup_pending()
     db.conn.commit()
 
 
@@ -63,6 +64,13 @@ def _write_strm(path, pickcode):
 
 
 class TestIncrementalSync:
+
+    def test_reset_db_clears_empty_cleanup_pending(self, gen, db):
+        assert db.mark_empty_cleanup_pending("/test", 1) is True
+
+        _reset_db(db)
+
+        assert db.get_empty_cleanup_pending("/test") is None
 
     def test_first_run_fallback(self, gen, db):
         _reset_db(db)
@@ -79,7 +87,7 @@ class TestIncrementalSync:
             "local_strm_path": str(tmp_dir / "old.strm"),
             "sha1": "sha_old", "parent_id": "/test",
         }])
-        (tmp_dir / "old.strm").write_text("old", encoding="utf-8")
+        _write_strm(tmp_dir / "old.strm", "old001")
         import strm_generator as sg
         sg._iter_files_115 = _build_fake_iter_files([
             {"name": "old.mp4", "is_dir": False, "pickcode": "old001",
@@ -145,7 +153,7 @@ class TestIncrementalSync:
     def test_unchanged(self, gen, db):
         _reset_db(db)
         sp = tmp_dir / "keep.strm"
-        sp.write_text("keep", encoding="utf-8")
+        _write_strm(sp, "pc002")
         db.batch_add_files([{
             "pickcode": "pc002", "file_name": "keep.mp4", "file_size": 100,
             "file_type": ".mp4", "pan_path": "/test/keep.mp4",
@@ -159,7 +167,7 @@ class TestIncrementalSync:
         ])
         r = gen.incremental_sync([{"from": "/test", "to": str(tmp_dir)}])
         assert r["unchanged"] == 1, f"r={r}"
-        assert sp.read_text(encoding="utf-8") == "keep"
+        assert "pickcode=pc002" in sp.read_text(encoding="utf-8")
 
     def test_moved_rename(self, gen, db):
         _reset_db(db)
@@ -321,8 +329,8 @@ class TestIncrementalSync:
         old_dir.mkdir(parents=True, exist_ok=True)
         p1 = old_dir / "ep1.strm"
         p2 = old_dir / "ep2.strm"
-        p1.write_text("http://x/redirect?pickcode=part001", encoding="utf-8")
-        p2.write_text("http://x/redirect?pickcode=part002", encoding="utf-8")
+        _write_strm(p1, "part001")
+        _write_strm(p2, "part002")
         db.batch_add_files([
             {"pickcode": "part001", "file_name": "ep1.mkv", "file_size": 100,
              "file_type": ".mkv", "pan_path": "/test/c1_partial/Old/Season 1/ep1.mkv",
@@ -916,6 +924,13 @@ class TestRustAccelerated:
 
     def test_incremental_sync_rust_exception_backfills(self, gen, db):
         _reset_db(db)
+        seed_path = tmp_dir / "inc_seed.strm"
+        _write_strm(seed_path, "incseedaaaaaaaaaaa")
+        db.batch_add_files([{
+            "pickcode": "incseedaaaaaaaaaaa", "file_name": "seed.mkv", "file_size": 100,
+            "file_type": ".mkv", "pan_path": "/test/inc_seed.mkv",
+            "local_strm_path": str(seed_path), "sha1": "sha_seed", "parent_id": "/test",
+        }])
         fake = MagicMock()
         fake.process_batch.side_effect = RuntimeError("boom")
         self._mock_processor(gen, fake)
@@ -928,9 +943,17 @@ class TestRustAccelerated:
         r = gen.incremental_sync([{"from": "/test", "to": str(tmp_dir)}])
         assert r["new"] == 1, f"r={r}"
         assert (tmp_dir / "inc_new.strm").exists(), "增量同步 Rust 失败时应回填 STRM"
+        assert db.get_sync_history(1)[0]["sync_type"] == "incremental"
 
     def test_incremental_rust_cancel_still_writes_scanned_candidate(self, gen, db):
         _reset_db(db)
+        seed_path = tmp_dir / "cancel_seed.strm"
+        _write_strm(seed_path, "cancelseedaaaaaaaa")
+        db.batch_add_files([{
+            "pickcode": "cancelseedaaaaaaaa", "file_name": "seed.mkv", "file_size": 100,
+            "file_type": ".mkv", "pan_path": "/test/cancel_seed.mkv",
+            "local_strm_path": str(seed_path), "sha1": "sha_seed", "parent_id": "/test",
+        }])
         pickcode = "d" * 17
         fake = MagicMock()
         fake.process_batch.return_value = _FakeRustResults(
@@ -951,6 +974,51 @@ class TestRustAccelerated:
         assert result["new"] == 1
         assert (tmp_dir / "cancel.strm").exists()
         assert db.get_file_by_pickcode(pickcode) is not None
+        assert db.get_sync_history(1)[0]["sync_type"] == "incremental"
+
+    @pytest.mark.parametrize("sync_type", ["full", "incremental"])
+    def test_rust_overlapping_mappings_keep_each_candidate(self, gen, db, sync_type):
+        _reset_db(db)
+        if sync_type == "incremental":
+            seed_path = tmp_dir / "rust_overlap_seed.strm"
+            _write_strm(seed_path, "rustoverseedaaaaaa")
+            db.batch_add_files([{
+                "pickcode": "rustoverseedaaaaaa", "file_name": "seed.mkv", "file_size": 100,
+                "file_type": ".mkv", "pan_path": "/test/rust_overlap_seed.mkv",
+                "local_strm_path": str(seed_path), "sha1": "sha_seed", "parent_id": "/test",
+            }])
+        pickcode = "rustoverlapaaaaaaaa"
+        first_root = tmp_dir / "rust_overlap_first"
+        second_root = tmp_dir / "rust_overlap_second"
+        fake = MagicMock()
+        fake.process_batch.return_value = _FakeRustResults(strm=[
+            _FakeStrmInfo("/test/rust_overlap.mp4", pickcode),
+            _FakeStrmInfo("/test/rust_overlap.mp4", pickcode),
+        ])
+        self._mock_processor(gen, fake)
+        import strm_generator as sg
+        sg._iter_files_115 = _build_fake_iter_files([
+            {"name": "rust_overlap.mp4", "is_dir": False, "pickcode": pickcode,
+             "pick_code": pickcode, "sha1": "sha_overlap", "id": 1, "parent_id": 0,
+             "size": 100, "path": "/test/rust_overlap.mp4"},
+        ])
+        mappings = [
+            {"from": "/test", "to": str(first_root)},
+            {"from": "/test", "to": str(second_root)},
+        ]
+
+        result = (
+            gen.full_sync(mappings)
+            if sync_type == "full"
+            else gen.incremental_sync(mappings)
+        )
+
+        assert result["new"] == 1
+        assert result["failed"] == 0
+        assert (first_root / "rust_overlap.strm").exists()
+        assert (second_root / "rust_overlap.strm").exists()
+        assert db.get_file_by_pickcode(pickcode) is not None
+        assert db.get_sync_history(1)[0]["sync_type"] == sync_type
 
     def test_real_rust_processor_full_sync(self, gen, db):
         pytest.importorskip("full_strm_sync")
@@ -980,7 +1048,7 @@ class TestRustAccelerated:
         old_pickcode = "b" * 17
         new_pickcode = "c" * 17
         old_path = root / "old.strm"
-        old_path.write_text("old", encoding="utf-8")
+        _write_strm(old_path, old_pickcode)
         db.batch_add_files([{
             "pickcode": old_pickcode,
             "file_name": "old.mkv",
@@ -1005,3 +1073,4 @@ class TestRustAccelerated:
         assert result["unchanged"] == 1
         assert (root / "new.strm").exists()
         assert db.get_file_by_pickcode(new_pickcode) is not None
+        assert db.get_sync_history(1)[0]["sync_type"] == "incremental"

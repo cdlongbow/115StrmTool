@@ -281,18 +281,13 @@ class Database:
 
         :return bool: 首次记录返回 True，已存在返回 False
         """
-        row = self.conn.execute(
-            "SELECT 1 FROM empty_cleanup_pending WHERE root_path=?",
-            (root_path,),
-        ).fetchone()
-        if row is not None:
-            return False
-        self.conn.execute(
-            "INSERT INTO empty_cleanup_pending (root_path, first_sync_id) VALUES (?, ?)",
+        cursor = self.conn.execute(
+            "INSERT OR IGNORE INTO empty_cleanup_pending (root_path, first_sync_id) "
+            "VALUES (?, ?)",
             (root_path, sync_id),
         )
         self.conn.commit()
-        return True
+        return cursor.rowcount == 1
 
     def get_empty_cleanup_pending(self, root_path: str) -> Optional[Dict]:
         """
@@ -347,7 +342,7 @@ class Database:
         base = parent_prefix.rstrip("/") or "/"
         if base == "/":
             cursor = self.conn.execute(
-                "SELECT pickcode, file_name, pan_path, local_strm_path, sha1 "
+                "SELECT pickcode, file_name, pan_path, local_strm_path, sha1, parent_id "
                 "FROM files WHERE status='active'"
             )
         else:
@@ -357,7 +352,7 @@ class Database:
                 .replace("_", "\\_")
             )
             cursor = self.conn.execute(
-                "SELECT pickcode, file_name, pan_path, local_strm_path, sha1 FROM files "
+                "SELECT pickcode, file_name, pan_path, local_strm_path, sha1, parent_id FROM files "
                 "WHERE status='active' AND (pan_path = ? OR pan_path LIKE ? ESCAPE '\\')",
                 (base, escaped + "/%"),
             )

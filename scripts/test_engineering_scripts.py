@@ -2,12 +2,15 @@
 Renovate 工程配置回归测试
 """
 
+import hashlib
 import importlib.util
 import json
 import re
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, List
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = ROOT / "renovate.json"
@@ -24,6 +27,15 @@ WORKFLOW_FILES = [
     ".github/workflows/ci.yml",
     ".github/workflows/release.yml",
 ]
+
+
+def _load_script(name: str):
+    script_path = ROOT / "scripts" / name
+    spec = importlib.util.spec_from_file_location(Path(name).stem, script_path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _load_config() -> Dict[str, Any]:
@@ -297,3 +309,260 @@ def test_inline_js_check_times_out_cleanly(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(module.subprocess, "run", fake_run)
 
     assert module.check_inline_js(html_path) == 1
+
+
+def test_vendored_wheels_match_manifest_and_hash_locks() -> None:
+    """
+    活跃 wheel 应全部登记 SHA-256 且哈希存在于锁文件
+    """
+    module = _load_script("install_local_wheels.py")
+    wheels = list(WHEELS_DIR.glob("*.whl"))
+
+    assert wheels
+    assert module.verify_local_wheels(WHEELS_DIR) == len(wheels)
+
+
+def test_active_wheels_use_locked_versions_and_exclude_unlocked_packages() -> None:
+    """
+    活跃 wheel 应使用锁定版本并排除未锁定包
+    """
+    names = {wheel.name for wheel in WHEELS_DIR.glob("*.whl")}
+
+    assert "python_concurrenttools-0.1.9.2-py3-none-any.whl" in names
+    assert "python_concurrenttools-0.1.9-py3-none-any.whl" not in names
+    assert not any(name.startswith("qrcode_terminal-") for name in names)
+
+
+def test_rust_wheels_use_independent_hash_lock() -> None:
+    """
+    Rust wheel 应仅由独立哈希锁覆盖
+    """
+    rust_lock = (ROOT / "combined/requirements-rust.lock").read_text(encoding="utf-8")
+    rust_wheels = list(WHEELS_DIR.glob("full_strm_sync-*.whl"))
+    locked_packages = set(re.findall(r"(?m)^([A-Za-z0-9_.-]+)==", rust_lock))
+
+    assert rust_wheels
+    assert locked_packages == {"full-strm-sync"}
+    for wheel in rust_wheels:
+        digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+        assert f"--hash=sha256:{digest}" in rust_lock
+    for lock_file in LOCK_FILES:
+        locked = (ROOT / lock_file).read_text(encoding="utf-8")
+        assert not re.search(r"(?m)^full[-_]strm[-_]sync==", locked)
+
+
+def test_wheel_verifier_rejects_manifest_hash_mismatch(tmp_path) -> None:
+    """
+    wheel 内容与 SHA-256 清单不符时应失败
+    """
+    module = _load_script("install_local_wheels.py")
+    wheel = tmp_path / "demo-1.0-py3-none-any.whl"
+    wheel.write_bytes(b"wheel")
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    lock = tmp_path / "requirements.lock"
+    lock.write_text(f"demo==1.0 \\\n    --hash=sha256:{digest}\n", encoding="utf-8")
+    (tmp_path / "SHA256SUMS").write_text(f"{'0' * 64}  {wheel.name}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="SHA-256 校验失败"):
+        module.verify_local_wheels(tmp_path, [lock])
+
+
+def test_wheel_verifier_rejects_unlisted_wheel(tmp_path) -> None:
+    """
+    未登记 SHA-256 的活跃 wheel 应失败
+    """
+    module = _load_script("install_local_wheels.py")
+    wheel = tmp_path / "demo-1.0-py3-none-any.whl"
+    wheel.write_bytes(b"wheel")
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    lock = tmp_path / "requirements.lock"
+    lock.write_text(f"demo==1.0 \\\n    --hash=sha256:{digest}\n", encoding="utf-8")
+    (tmp_path / "SHA256SUMS").write_text(f"{digest}  {wheel.name}\n", encoding="utf-8")
+    (tmp_path / "other-1.0-py3-none-any.whl").write_bytes(b"other")
+
+    with pytest.raises(ValueError, match="未登记 SHA-256"):
+        module.verify_local_wheels(tmp_path, [lock])
+
+
+def test_wheel_verifier_rejects_missing_wheel(tmp_path) -> None:
+    """
+    哈希清单指向不存在的 wheel 时应失败
+    """
+    module = _load_script("install_local_wheels.py")
+    lock = tmp_path / "requirements.lock"
+    lock.write_text("demo==1.0\n", encoding="utf-8")
+    (tmp_path / "SHA256SUMS").write_text(f"{'0' * 64}  demo-1.0-py3-none-any.whl\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="指向不存在的 wheel"):
+        module.verify_local_wheels(tmp_path, [lock])
+
+
+def test_wheel_verifier_rejects_hash_missing_from_lock(tmp_path) -> None:
+    """
+    wheel 哈希未进入锁文件时应失败
+    """
+    module = _load_script("install_local_wheels.py")
+    wheel = tmp_path / "demo-1.0-py3-none-any.whl"
+    wheel.write_bytes(b"wheel")
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    lock = tmp_path / "requirements.lock"
+    lock.write_text(f"demo==1.0 \\\n    --hash=sha256:{'0' * 64}\n", encoding="utf-8")
+    (tmp_path / "SHA256SUMS").write_text(f"{digest}  {wheel.name}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="未进入哈希锁"):
+        module.verify_local_wheels(tmp_path, [lock])
+
+
+def test_workflows_install_only_from_hash_locks() -> None:
+    """
+    CI 与发布流程应校验 wheel 后按哈希锁安装全部运行时包
+    """
+    for workflow_file in WORKFLOW_FILES:
+        workflow = (ROOT / workflow_file).read_text(encoding="utf-8")
+        assert "python scripts/install_local_wheels.py combined/wheels" in workflow
+        assert "-r combined/requirements-dev.lock" in workflow
+        assert "-r combined/requirements-rust.lock" in workflow
+        assert workflow.count("--require-hashes") >= 2
+        assert "pip install -U pip" not in workflow
+        assert "full_strm_sync==0.1.6" not in workflow
+        assert "continue-on-error" not in workflow
+
+
+def test_setup_py314_requires_real_sdk_and_rust_contract() -> None:
+    """
+    Python 3.14 环境脚本应安装 Rust 哈希锁并无条件执行真实契约冒烟
+    """
+    setup = (ROOT / "scripts/setup_py314.sh").read_text(encoding="utf-8")
+
+    assert "python3 scripts/install_local_wheels.py combined/wheels" in setup
+    assert "-r combined/requirements-rust.lock" in setup
+    assert '"full_strm_sync==0.1.6"' not in setup
+    assert '"$VENV_DIR/bin/python" "$REPO_ROOT/scripts/smoke_sdk_contract.py"' in setup
+    assert "|| true" not in setup
+
+
+def test_frozen_sdk_smoke_uses_sdk_flag_and_timeout(tmp_path, monkeypatch) -> None:
+    """
+    冻结 exe 冒烟应强制执行 --sdk-smoke
+    """
+    module = _load_script("smoke_frozen_exe.py")
+    observed = {}
+
+    def fake_run(command, **kwargs):
+        observed["command"] = command
+        observed["timeout"] = kwargs["timeout"]
+        return subprocess.CompletedProcess(command, 0, "SDK smoke OK", "")
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    exe = tmp_path / "app.exe"
+
+    module._check_sdk_smoke(exe)
+
+    assert observed["command"] == [str(exe), "--sdk-smoke"]
+    assert observed["timeout"] == 30
+
+
+def test_frozen_sdk_smoke_failure_is_fatal(tmp_path, monkeypatch) -> None:
+    """
+    冻结 exe SDK 冒烟非零退出应失败
+    """
+    module = _load_script("smoke_frozen_exe.py")
+    monkeypatch.setattr(
+        module.subprocess,
+        "run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 1, "", "broken"),
+    )
+
+    with pytest.raises(RuntimeError, match="SDK 冻结 exe 冒烟失败"):
+        module._check_sdk_smoke(tmp_path / "app.exe")
+
+
+def test_frozen_smoke_runs_sdk_and_rust_before_service(tmp_path, monkeypatch) -> None:
+    """
+    冻结 exe 应在启动服务前依次执行 SDK 与 Rust 冒烟
+    """
+    module = _load_script("smoke_frozen_exe.py")
+    calls = []
+    monkeypatch.setattr(module, "_check_sdk_smoke", lambda _path: calls.append("sdk"))
+    monkeypatch.setattr(module, "_check_rust_smoke", lambda _path: calls.append("rust"))
+    monkeypatch.setattr(
+        module.subprocess,
+        "Popen",
+        lambda *_args, **_kwargs: calls.append("server") or object(),
+    )
+    monkeypatch.setattr(
+        module,
+        "_wait_for_config",
+        lambda _path, _timeout: calls.append("config")
+        or {"admin_host": "127.0.0.1", "admin_port": 8100, "admin_token": "token"},
+    )
+    monkeypatch.setattr(module, "_check_endpoints", lambda *_args: calls.append("endpoints"))
+    monkeypatch.setattr(module, "_stop_process", lambda _process: calls.append("stop"))
+
+    module.smoke_frozen_exe(tmp_path / "app.exe", tmp_path / "data", "20261208", 1.0)
+
+    assert calls == ["sdk", "rust", "server", "config", "endpoints", "stop"]
+
+
+def test_release_requires_completed_successful_ci_for_same_commit() -> None:
+    """
+    发布流程应阻止 CI 未完成或失败的提交发版
+    """
+    release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+
+    assert "actions: read" in release
+    assert "Require successful CI for this commit" in release
+    assert "gh run list --workflow ci.yml --commit $env:GITHUB_SHA" in release
+    assert '$_.status -eq "completed"' in release
+    assert '$_.conclusion -eq "success"' in release
+    assert '$_.headSha -eq $env:GITHUB_SHA' in release
+
+
+def test_workflow_actions_are_pinned_to_full_commit_sha() -> None:
+    """
+    第三方 Action 应固定完整 commit SHA
+    """
+    for workflow_file in WORKFLOW_FILES:
+        workflow = (ROOT / workflow_file).read_text(encoding="utf-8")
+        action_refs = re.findall(r"uses:\s*([^\s]+)", workflow)
+        assert action_refs
+        for action_ref in action_refs:
+            assert re.fullmatch(r"[^@\s]+@[0-9a-f]{40}", action_ref), action_ref
+
+
+def test_release_dependency_manifest_uses_locked_metadata_only() -> None:
+    """
+    发布依赖清单应使用 importlib.metadata 且仅输出锁定包
+    """
+    release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+
+    assert "from importlib.metadata import distributions" in release
+    assert "dist.metadata['Name'] + '==' + dist.version" in release
+    assert "combined/requirements-rust.lock" in release
+    assert "subprocess.check_output" not in release
+    assert "pip', 'freeze" not in release
+    assert "direct_url" not in release
+
+
+def test_build_includes_sdk_smoke_imports_and_metadata() -> None:
+    """
+    冻结构建应包含 SDK 冒烟所需导入与发行包元数据
+    """
+    build = (ROOT / "combined/build_exe.py").read_text(encoding="utf-8")
+
+    assert '"aiohttp"' in build
+    assert '"magnet2torrent"' in build
+    assert '"--copy-metadata", "p115client"' in build
+    assert '"--copy-metadata", "full_strm_sync"' in build
+
+
+def test_sdk_contract_checks_exact_versions_and_required_imports() -> None:
+    """
+    真实 SDK 契约应校验精确版本并导入 magnet2torrent 与 aiohttp
+    """
+    smoke = (ROOT / "scripts/smoke_sdk_contract.py").read_text(encoding="utf-8")
+
+    assert '_distribution_version("p115client", "0.0.9.8")' in smoke
+    assert '_distribution_version("full-strm-sync", "0.1.6")' in smoke
+    assert '_real_module("magnet2torrent")' in smoke
+    assert '_real_module("aiohttp")' in smoke

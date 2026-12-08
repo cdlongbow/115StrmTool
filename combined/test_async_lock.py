@@ -3,7 +3,13 @@
 """
 import asyncio
 
-from utils import AsyncKeyLock, AsyncTtlCache, PlaybackLogDeduper
+from utils import (
+    AsyncKeyLock,
+    AsyncTtlCache,
+    PlaybackLogDeduper,
+    get_internal_service_token,
+    is_internal_service_token_valid,
+)
 
 
 def test_key_lock_serializes_same_key():
@@ -61,6 +67,15 @@ def test_key_lock_cleanup_empty():
         return len(lock._locks)
 
     assert asyncio.run(_run()) == 0, "无使用者后锁应被清理"
+
+
+def test_internal_service_token_validation():
+    token = get_internal_service_token()
+    assert token
+    assert is_internal_service_token_valid(token) is True
+    assert is_internal_service_token_valid("") is False
+    assert is_internal_service_token_valid(token + "x") is False
+    assert is_internal_service_token_valid("非 ASCII token") is False
 
 
 def test_playback_log_deduper_window(monkeypatch):

@@ -6,6 +6,7 @@
 上游 Emby/115 全部经 httpx.MockTransport 模拟，无真实网络
 """
 import asyncio
+import time
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -40,7 +41,15 @@ class FlakyStream(httpx.AsyncByteStream):
 class FakeUpstream:
     """按脚本应答的假上游：entry HEAD 出 302，CDN GET/HEAD 按脚本序列返回"""
 
-    def __init__(self, cdn_script=None, passthrough_emby=False):
+    def __init__(
+        self,
+        cdn_script=None,
+        passthrough_emby=False,
+        entry_url=ENTRY_URL,
+        entry_response_headers=None,
+        entry_statuses=None,
+        playback_sources=None,
+    ):
         self.cdn_script = cdn_script or [
             (206, {"content-range": "bytes 0-3/4", "accept-ranges": "bytes",
                    "content-length": "4"}, b"BODY")
@@ -51,18 +60,39 @@ class FakeUpstream:
         self.ranges = []
         self.last_headers = None
         self.entry_headers = None
+        self.entry_headers_history = []
+        self.entry_url = entry_url
+        self.entry_response_headers = entry_response_headers or {}
+        self.entry_statuses = entry_statuses or [302]
+        self.entry_status_index = 0
+        self.playback_sources = playback_sources or []
         self.passthrough_emby = passthrough_emby
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         url = str(request.url)
+        path = url.split("?", 1)[0].lower()
+        if (
+            url.startswith("http://emby.test")
+            and request.method == "POST"
+            and path.endswith("/playbackinfo")
+        ):
+            return httpx.Response(200, json={"MediaSources": self.playback_sources})
         if self.passthrough_emby and url.startswith("http://emby.test"):
             return httpx.Response(200, content=b"EMBY")
-        if url.startswith(ENTRY_URL) and request.method == "HEAD":
+        if url.startswith(self.entry_url) and request.method == "HEAD":
             self.head_count += 1
-            self.entry_headers = dict(request.headers.multi_items())
-            return httpx.Response(
-                302, headers={"location": f"{CDN_PREFIX}f{self.head_count}"}
-            )
+            self.entry_headers = {
+                key.lower(): value for key, value in request.headers.multi_items()
+            }
+            self.entry_headers_history.append(self.entry_headers)
+            status = self.entry_statuses[
+                min(self.entry_status_index, len(self.entry_statuses) - 1)
+            ]
+            self.entry_status_index += 1
+            headers = dict(self.entry_response_headers)
+            if status in (301, 302, 303, 307, 308):
+                headers["location"] = f"{CDN_PREFIX}f{self.head_count}"
+            return httpx.Response(status, headers=headers)
         if url.startswith(CDN_PREFIX) and request.method == "HEAD":
             return httpx.Response(200, headers={"content-length": "4"})
         if url.startswith(CDN_PREFIX) and request.method == "GET":
@@ -98,8 +128,16 @@ async def _with_lifespan(
     mode: str, upstream: FakeUpstream, client_ip: str = "127.0.0.1",
     mutate_app=None,
 ) -> httpx.AsyncClient:
-    app = create_app(emby_host="http://emby.test", playback_mode=mode)
+    app = create_app(
+        emby_host="http://emby.test",
+        playback_mode=mode,
+        redirect_url_prefix="http://entry.test",
+    )
     await app.router.lifespan_context(app).__aenter__()
+    await app.state.http_client_follow.aclose()
+    app.state.http_client_follow = httpx.AsyncClient(
+        transport=httpx.MockTransport(upstream.handler)
+    )
     _seed_strm_cache(app)
     if mutate_app is not None:
         mutate_app(app)
@@ -184,6 +222,212 @@ class TestStreamProxyForwarding:
         ] + [v for v in resp.headers.values() if "entry.test" in v]
         assert leaked == []
         assert b"115" not in resp.content
+
+
+class TestPlaybackCacheIsolation:
+    def test_remote_redirect_target_receives_no_internal_headers(self):
+        remote_url = "http://remote.test/redirect_url?pickcode=" + "2" * 17
+        upstream = FakeUpstream(entry_url=remote_url)
+
+        def _mutate(app):
+            app.state.strm_source_cache.put(ITEM_ID, {"ms1": remote_url})
+
+        async def _run():
+            client = await _with_lifespan(
+                "stream_proxy", upstream, mutate_app=_mutate
+            )
+            async with client:
+                return await client.get(MEDIA_URL, headers=LAN_HEADERS)
+
+        response = asyncio.run(_run())
+        assert response.status_code == 206
+        headers = {
+            key.lower(): value
+            for key, value in upstream.entry_headers_history[0].items()
+        }
+        assert "x-strm-session-id" not in headers
+        assert "x-strm-client-ip" not in headers
+        assert "x-strm-internal-token" not in headers
+
+    def test_playback_caches_isolate_ip_fallback(self):
+        upstream = FakeUpstream()
+        captured = {}
+
+        def _capture(app):
+            captured["app"] = app
+
+        async def _run():
+            client = await _with_lifespan(
+                "stream_proxy", upstream, mutate_app=_capture
+            )
+            async with client:
+                await client.get(
+                    MEDIA_URL,
+                    headers={**LAN_HEADERS, "x-forwarded-for": "192.168.1.51"},
+                )
+                await client.get(
+                    MEDIA_URL,
+                    headers={**LAN_HEADERS, "x-forwarded-for": "192.168.1.52"},
+                )
+            return captured["app"]
+
+        app = asyncio.run(_run())
+        assert upstream.head_count == 2
+        assert len(app.state.playback_session_cache._data) == 2
+        assert len(app.state.playback_url_cache._data) == 2
+
+    def test_playback_caches_isolate_strm_session_header(self):
+        upstream = FakeUpstream()
+        captured = {}
+
+        def _capture(app):
+            captured["app"] = app
+
+        async def _run():
+            client = await _with_lifespan(
+                "stream_proxy", upstream, mutate_app=_capture
+            )
+            async with client:
+                await client.get(
+                    MEDIA_URL,
+                    headers={**LAN_HEADERS, "x-strm-session-id": "session-a"},
+                )
+                await client.get(
+                    MEDIA_URL,
+                    headers={**LAN_HEADERS, "x-strm-session-id": "session-b"},
+                )
+            return captured["app"]
+
+        app = asyncio.run(_run())
+        assert upstream.head_count == 2
+        assert len(app.state.playback_session_cache._data) == 2
+        assert len(app.state.playback_url_cache._data) == 2
+
+    def test_copy_cache_ttl_caps_proxy_caches(self):
+        upstream = FakeUpstream(
+            entry_response_headers={"x-strm-copy-cache-ttl": "5"}
+        )
+        captured = {}
+
+        def _capture(app):
+            captured["app"] = app
+
+        async def _run():
+            client = await _with_lifespan(
+                "stream_proxy", upstream, mutate_app=_capture
+            )
+            async with client:
+                return await client.get(MEDIA_URL, headers=LAN_HEADERS)
+
+        response = asyncio.run(_run())
+        assert response.status_code == 206
+        app = captured["app"]
+        for cache in (
+            app.state.playback_url_cache,
+            app.state.playback_session_cache,
+        ):
+            entries = list(cache._data.values())
+            assert len(entries) == 1
+            assert 0 < entries[0][1] - time.monotonic() <= 5.0
+
+    def test_copy_cache_ttl_zero_disables_proxy_caches(self):
+        upstream = FakeUpstream(
+            entry_response_headers={"x-strm-copy-cache-ttl": "0"}
+        )
+        captured = {}
+
+        def _capture(app):
+            captured["app"] = app
+
+        async def _run():
+            client = await _with_lifespan(
+                "stream_proxy", upstream, mutate_app=_capture
+            )
+            async with client:
+                await client.get(MEDIA_URL, headers=LAN_HEADERS)
+                await client.get(MEDIA_URL, headers=LAN_HEADERS)
+            return captured["app"]
+
+        app = asyncio.run(_run())
+        assert upstream.head_count == 2
+        assert app.state.playback_url_cache._data == {}
+        assert app.state.playback_session_cache._data == {}
+
+
+class TestPlaybackInfoSessionAndDiagnostics:
+    def test_playback_info_and_stream_share_device_session_headers(self):
+        sources = [{
+            "Id": "ms1",
+            "Path": ENTRY_URL,
+            "IsRemote": True,
+            "Protocol": "Http",
+        }]
+        upstream = FakeUpstream(playback_sources=sources)
+
+        async def _run():
+            client = await _with_lifespan("redirect", upstream)
+            async with client:
+                for device_id in ("device-a", "device-b"):
+                    headers = {
+                        "user-agent": "Same-UA",
+                        "x-emby-device-id": device_id,
+                    }
+                    playback = await client.post(
+                        "/Items/item1/PlaybackInfo", headers=headers, json={}
+                    )
+                    stream = await client.get(MEDIA_URL, headers=headers)
+                    assert playback.status_code == 200
+                    assert stream.status_code == 302
+            return upstream
+
+        upstream = asyncio.run(_run())
+        session_ids = [
+            headers["x-strm-session-id"]
+            for headers in upstream.entry_headers_history
+        ]
+        assert len(session_ids) == 4
+        assert session_ids[0] == session_ids[1]
+        assert session_ids[2] == session_ids[3]
+        assert session_ids[0] != session_ids[2]
+
+    def test_playback_info_diagnostics_use_pickcode_and_independent_failure_key(self):
+        sources = [
+            {
+                "Id": f"ms{index}",
+                "Path": f"http://entry.test/{name}?pickcode={pickcode}",
+                "IsRemote": True,
+                "Protocol": "Http",
+            }
+            for index, (name, pickcode) in enumerate(
+                (("ok1", "a" * 17), ("ok2", "b" * 17), ("fail", "c" * 17))
+            )
+        ]
+        upstream = FakeUpstream(
+            entry_url="http://entry.test/",
+            entry_statuses=[302, 302, 502, 302, 302, 502],
+            playback_sources=sources,
+        )
+
+        async def _run():
+            client = await _with_lifespan("redirect", upstream)
+            async with client:
+                for _ in range(2):
+                    response = await client.post(
+                        "/Items/item1/PlaybackInfo",
+                        headers={**LAN_HEADERS, "user-agent": "Same-UA"},
+                        json={},
+                    )
+                    assert response.status_code == 200
+
+        with (
+            patch("proxy_app.media_diag_enabled", return_value=True),
+            patch("proxy_app.logger.info") as info_log,
+        ):
+            asyncio.run(_run())
+
+        messages = [call.args[0] for call in info_log.call_args_list]
+        assert sum("302 直链下发诊断" in message for message in messages) == 2
+        assert sum("302 直链解析失败诊断" in message for message in messages) == 1
 
 
 class TestStreamProxySelfHealing:
@@ -598,7 +842,11 @@ class TestStreamProxyReResolveGuard:
         hits = {"n": 0}
 
         async def _run():
-            app = create_app(emby_host="http://emby.test", playback_mode="stream_proxy")
+            app = create_app(
+                emby_host="http://emby.test",
+                playback_mode="stream_proxy",
+                redirect_url_prefix="http://entry.test",
+            )
             async with app.router.lifespan_context(app):
                 _seed_strm_cache(app)
                 client = _make_client(app, upstream)
@@ -633,7 +881,11 @@ class TestStreamProxyReResolveGuard:
         )
 
         async def _run():
-            app = create_app(emby_host="http://emby.test", playback_mode="stream_proxy")
+            app = create_app(
+                emby_host="http://emby.test",
+                playback_mode="stream_proxy",
+                redirect_url_prefix="http://entry.test",
+            )
             async with app.router.lifespan_context(app):
                 _seed_strm_cache(app)
                 client = _make_client(app, upstream)

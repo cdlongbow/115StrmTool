@@ -63,15 +63,15 @@ Agent 在任务执行过程中发现的条目应遵循以下格式：
 
 ### 115 SDK 依赖升级约束
 - Date: 2026-10-03（2026-11-23 迁移 0.0.9.7.2；2026-12-08 升级 0.0.9.8）
-- Context: Agent 在执行上游借鉴分析时发现；2026-12-08 完成 0.0.9.8 升级，Python 3.12/3.14 锁定依赖下真实 SDK、Rust 契约与全量 573 测试通过
+- Context: Agent 在执行上游借鉴分析时发现；2026-12-08 完成 0.0.9.8 升级，Python 3.12/3.14 锁定依赖下真实 SDK、Rust 契约与全量 628 测试通过
 - Category: 环境配置
 - Instructions:
   - p115client 现钉 `0.0.9.8`（官方 PyPI wheel，SHA-256 `23ff0e55e64e49570c779c83609f50d71c5614034eba46d7e739642be60c78f9`）；`iterdir` 模块已裁减，`iter_files_with_path` 改为 `iter_files(..., with_path=True)`，涉及 `combined/strm_generator.py` 两处（import + 调用）
   - 0.0.9.8 延续 `python-httpfile 0.0.6.3`、`python-http_request 0.1.7.2`、`python-dictattr 0.0.5` 依赖，并新增 aiohttp/magnet2torrent/rich 等传递依赖；旧 p115client wheel 移入 `combined/wheels/_obsolete/`（.gitignore 已忽略），requirements 与两把哈希锁已同步
   - `download_url` 返回的 `P115URL` 携带与直链绑定的 `headers`（UA/Cookie，取决于直链 `f` 参数）；下载必须转发，`strm_generator._download_aux_file` 已修（`_download_headers_of` 提取）
-  - p115cipher 放宽至 `>=0.0.6`（0.7.2 要求 `>=0.0.6`，现装 `0.0.6`）；python-concurrenttools 解除 `<0.1.9` 上限，改钉 `>=0.1.9`
-  - 新增依赖 `call_sleep==0.0.1`；`combined/wheels/` 已同步替换 p115client/httpfile/http_request/dictattr/p115cipher/python_concurrenttools 轮包（CI per-wheel 安装模式）
-  - 钉版必须写进 requirements 显式约束；上游本地 wheels + --find-links 不防 pip 拉远端高版本
+  - p115cipher 放宽至 `>=0.0.6`（0.7.2 要求 `>=0.0.6`，现装 `0.0.6`）；python-concurrenttools 下限为 `>=0.1.9.2`，vendored wheel 与锁文件保持同版
+  - 新增依赖 `call_sleep==0.0.1`；`combined/wheels/` 现有 53 个活跃 wheel，旧 p115client/python-concurrenttools 与未锁定的 qrcode-terminal 已移入 `_obsolete/`
+  - 钉版必须写进 requirements 显式约束；CI 先由 `scripts/install_local_wheels.py` 校验 `SHA256SUMS` 与哈希锁，再统一按 `requirements-dev.lock`/`requirements-rust.lock` 安装，禁止无哈希预安装
   - 沙箱 Python 3.11 不得 pip install 真实 SDK（setuptools>=77 需 3.12）；测试涉及 p115client 时用 patch.dict / conftest stub_modules 注入假模块；真实 SDK 冒烟改用 uv 3.14 venv，2026-11-25 以 `combined/wheels/` 实际 wheel 装机验证 292 用例全绿、逐文件 standalone 全绿
   - 升级踩坑记录：p115client 0.0.9.7.8.3 的 METADATA 把 `python-http_request` 下限提到 0.1.7.2，不能只换 p115client/httpfile 两个轮包
 
@@ -126,7 +126,8 @@ Agent 在任务执行过程中发现的条目应遵循以下格式：
   - 2026-11-25 决策（2026-12-08 已解除）：full_strm_sync 0.1.6 已按 10 字段配置与四类结果契约完成适配；Rust 仅分类媒体，Python 负责 STRM 写盘、附属下载、数据库写入与失败回填。UI 开关已恢复且默认关闭，模块缺失或处理失败自动回退纯 Python；8 个 cp314 wheel 已入 `combined/wheels/`，3.11 stub 582 通过/2 跳过，3.12/3.14 真实 cp314 全量 584 通过，SDK/Rust 契约与 `--rust-smoke` 通过
   - 2026-11-25 发版前审查修复：C1 整目录搬迁增加守卫——同轮新增文件写在旧目录、扫描失败根不做整目录搬移（仍逐文件迁移已确认改名）、父子改名目标不一致时放弃父目录整搬；另修正过期 p115client pin 提示、wheels 计数 45→46、README/DEVELOPER_GUIDE 开发安装（逐 wheel 容错）、CHANGELOG 表述。新增 3 用例，全量 301（3.11 stub + 3.14 真实 SDK）全绿；附属文件延后列表的内存观察保留，不阻塞发版
   - 2026-11-27 九巡：DDSRem main 与 feat/p115strmhelper-v3 相对八巡均无新增，基线分别为 `8cc17862` 与 `1098d8d5`；zkmydgth 新增 11 条（最新 `20c8300c`），ConfigBackup v3.5.0/v3.5.1 仅 App 表单与详情布局，TgSignin v1.3.1/v1.3.2 仅详情卡片与 App 表单，均未触及备份凭据边界、签到互斥或调度逻辑，其余为豆瓣/综艺/保种/离线机器人/特效字幕等无关功能面；115-station 与 LitePan 无新增，基线分别为 `d4251d00` 与 `e0e29c0e`；DDSRem Issue 面 #510 为 CloudDrive2 整理改名回滚、#481 为 123 file/list 参数、#505 为八巡已记录的离线下载重试，均不命中本仓库功能面；无可借鉴项与待用户决策项
-  - 2026-12-08 十巡：DDSRem main `8cc17862` 与 V3 `1098d8d5` 均无新提交；DDSRem #511 暴露同 UA 多端播放复用同一缓存地址、无法触发副本，已于 2026-12-08 落地设备会话键并将副本清理窗口提升到 30 秒；p115client 0.0.9.8 已完成 3.12/3.14 验证并升级。zkmydgth 最新 `dc92d3db`，基线后 13 条均为其他插件更新或 MoviePilot 详情页 Bearer 鉴权加固，P115/115 端点/同步/清理/播放无更新。115-station 最新 `1c55c9fb`，默认分支仅 TG 机器人链接识别；未合并 PR #7 命中空/不完整目录暂缓清理、移动侧车收口、逐条同步日志与播放日志去重，PR #8 与 Issue #6 属挂载/多网盘生态不借鉴。LitePan 最新 `0a5fd497`，基线后 11 条，直接命中快速扫描重复 pickcode/无进展页检测、清理前 STRM 归属复核、大规模清理保护；当前快速扫描缺重复页检测、清理侧未复核 pickcode，列为 P1；两项 P1 已于 2026-12-08 落地：快速扫描拒绝页内/跨页重复 pickcode 与文件 ID、无进展页和缺失 pickcode，残留清理前复核 STRM pickcode 归属。空根二次确认、同 UA 会话识别与播放日志 30 秒窗口去重已于 2026-12-08 落地
+  - 2026-12-08 十巡：DDSRem main `8cc17862` 与 V3 `1098d8d5` 均无新提交；DDSRem #511 暴露同 UA 多端播放复用同一缓存地址、无法触发副本，已于 2026-12-08 落地设备会话键并将副本清理窗口提升到 30 秒；p115client 0.0.9.8 已完成 3.12/3.14 验证并升级。zkmydgth 最新 `dc92d3db`，基线后 13 条均为其他插件更新或 MoviePilot 详情页 Bearer 鉴权加固，P115/115 端点/同步/清理/播放无更新。115-station 最新 `1c55c9fb`，默认分支仅 TG 机器人链接识别；未合并 PR #7 命中空/不完整目录暂缓清理、移动侧车收口、逐条同步日志与播放日志去重，PR #8 与 Issue #6 属挂载/多网盘生态不借鉴。LitePan 最新 `0a5fd497`，基线后 11 条，直接命中快速扫描重复 pickcode/无进展页检测、清理前 STRM 归属复核、大规模清理保护；升级前快速扫描缺重复页检测、清理侧未复核 pickcode，列为 P1；两项 P1 已于 2026-12-08 落地：快速扫描拒绝页内/跨页重复 pickcode 与文件 ID、无进展页和缺失 pickcode，残留清理前复核 STRM pickcode 归属。空根二次确认、同 UA 会话识别与播放日志 30 秒窗口去重已于 2026-12-08 落地
+  - 2026-12-08 发版前审查加固：修复重复/重叠映射绕过空根确认、父根清理波及失败子根、清理取消继续删除、STRM 非原子写与未变更归属漏检；副本直链缓存限制在清理窗口内，代理缓存纳入设备会话，内部会话头仅发往配置跳转服务，停止服务补删副本。vendored wheel 增加 SHA256SUMS 与独立 Rust 哈希锁，CI/发版改为先校验后按锁安装，冻结 exe 增加 SDK 冒烟
 
 [CI 构建运行时升级到 Python 3.14]
 - Date: 2026-11-03
@@ -134,7 +135,7 @@ Agent 在任务执行过程中发现的条目应遵循以下格式：
 - Category: Build Methods
 - Instructions:
   - ci.yml 与 release.yml 的 python-version 已切 `3.14`（20261031 之后生效，下一版 exe 内嵌 CPython 3.14）；沙箱本地仍是 3.11，本地门禁不代表 3.14 行为，最终以 CI 为准
-  - `full_strm_sync` 不在 PyPI，`combined/wheels/` 已同时提供 cp312/cp314 ABI；requirements.txt 保留注释说明，由 CI 按平台安装。`scripts/setup_py314.sh` 会在锁定依赖安装后显式执行 `uv pip install --python <venv>/bin/python --find-links combined/wheels full_strm_sync==0.1.6`
+  - `full_strm_sync` 不在 PyPI，`combined/wheels/` 已同时提供 cp312/cp314 ABI；由 `combined/requirements-rust.lock` 单独锁定。`scripts/setup_py314.sh` 会安装开发锁与 Rust 锁、校验全部 wheel，并无条件执行真实 SDK/Rust 契约冒烟
   - 3.14 下 Rust 加速已可用且默认关闭；启用后 Rust 仅做媒体分类，STRM 写盘与数据库一致性仍由 Python 负责，失败自动回退纯 Python
   - 2026-11-07：GitHub Actions storage 看 artifacts/Packages；public repo 的标准 runner 分钟免费，artifact 仍会吃账户 Actions 存储。发布 exe 已由 softprops/action-gh-release 作为 Release Assets 上传，release.yml 不再用 upload-artifact；未来若需要 workflow artifacts，优先短保留或只在调试分支开启
 
@@ -163,7 +164,7 @@ Agent 在任务执行过程中发现的条目应遵循以下格式：
 - Category: Environment Configuration
 - Instructions:
   - 沙箱重开不会自动装新版 Python：系统 `python3` 只读基础镜像且随重建漂移（已观察到 3.11 与 3.12 两种），会话内自装的 conda/uv 运行时、venv、`pip --break-system-packages` 包在重开后全部丢失，按下方步骤重装即可
-  - 快速就绪（对齐 CI 3.14，含真实 SDK、Rust 轮包与门禁工具）：直接运行 `bash scripts/setup_py314.sh <venv目录> [--test]`；脚本会安装 uv/CPython 3.14、锁定依赖和 `full_strm_sync==0.1.6` cp314 wheel。uv venv 不含 pip，uv 托管解释器拒绝被直接修改，一律走 `uv pip install --python`
+  - 快速就绪（对齐 CI 3.14，含真实 SDK、Rust 轮包与门禁工具）：直接运行 `bash scripts/setup_py314.sh <venv目录> [--test]`；脚本会安装 uv/CPython 3.14、开发锁与 Rust 锁，校验 wheel 并执行真实契约冒烟。uv venv 不含 pip，uv 托管解释器拒绝被直接修改，一律走 `uv pip install --python`
   - **uv venv 目录内没有 `uv` 与 `pip` 二进制**：后续安装必须调用系统 PATH 里的 `uv` 命令并带 `--python <venv>/bin/python`，调用 `<venv>/bin/uv` 会报 not found（2026-11-23 实测踩坑）
   - **配方已固化为一键脚本 `scripts/setup_py314.sh`**：`bash scripts/setup_py314.sh [venv目录] [--test]`，默认 venv `/tmp/opencode/py314-venv`，`--test` 追加全量 pytest；内部对 `uv venv` 加 `--clear` 保证可重复执行（否则已存在 venv 时报错退出）；2026-11-23 实测通过
   - 2026-11-23 实测：沙箱内按此配方完整复现成功——`uv python install 3.14` 下载 cpython 3.14.10 约 14 秒装好，81 个包（含真实 p115client==0.0.9.7.2 / p115cipher==0.0.6 / python-concurrenttools==0.1.9 / call_sleep==0.0.1）安装顺畅，真实 SDK 全量 289 用例全绿；沙箱重置后可直接照此重建 3.14 环境

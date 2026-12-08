@@ -90,6 +90,106 @@ class TestPlaybackSessionIdentity:
         assert asyncio.run(_run()) is True
 
 
+class TestRedirectHeaderIsolation:
+
+    def _request(self):
+        return SimpleNamespace(
+            headers={
+                "user-agent": "Emby/Test",
+                "authorization": "Bearer secret",
+                "x-strm-session-id": "incoming-session",
+                "x-emby-device-id": "device-a",
+            },
+            client=SimpleNamespace(host="192.168.1.10"),
+        )
+
+    def test_trusted_redirect_receives_internal_headers(self):
+        from proxy_app import _build_redirect_headers
+        from utils import get_internal_service_token
+
+        headers = _build_redirect_headers(
+            self._request(),
+            "http://entry.test/api/redirect_url?pickcode=" + "a" * 17,
+            "http://entry.test/api",
+        )
+        assert headers["x-strm-session-id"]
+        assert headers["x-strm-client-ip"] == "192.168.1.10"
+        assert headers["x-strm-internal-token"] == get_internal_service_token()
+        assert "authorization" not in headers
+
+    def test_remote_redirect_does_not_receive_internal_headers(self):
+        from proxy_app import _build_redirect_headers
+
+        headers = _build_redirect_headers(
+            self._request(),
+            "http://remote.test/redirect_url?pickcode=" + "a" * 17,
+            "http://entry.test",
+        )
+        assert "x-strm-session-id" not in headers
+        assert "x-strm-client-ip" not in headers
+        assert "x-strm-internal-token" not in headers
+
+    def test_same_origin_outside_configured_path_does_not_receive_internal_headers(self):
+        from proxy_app import _build_redirect_headers
+
+        headers = _build_redirect_headers(
+            self._request(),
+            "http://entry.test/other?pickcode=" + "a" * 17,
+            "http://entry.test/api",
+        )
+        assert "x-strm-session-id" not in headers
+        assert "x-strm-client-ip" not in headers
+        assert "x-strm-internal-token" not in headers
+
+
+class TestMainStartupFailure:
+
+    def test_emby_start_failure_preserves_handles_when_stop_unconfirmed(self, monkeypatch):
+        import main
+
+        server = SimpleNamespace(should_exit=False, run=lambda: None)
+
+        class _Thread:
+            def __init__(self, target, daemon=None):
+                self.target = target
+                self.daemon = daemon
+
+            def start(self):
+                return None
+
+            def is_alive(self):
+                return True
+
+        statuses = []
+        monkeypatch.setattr(main, "EMBY_SERVER", None)
+        monkeypatch.setattr(main, "EMBY_THREAD", None)
+        monkeypatch.setattr(
+            main.config_manager,
+            "get",
+            lambda: {
+                "emby": {
+                    "enabled": True,
+                    "emby_host": "http://emby.test",
+                    "proxy_host": "127.0.0.1",
+                    "proxy_port": 8097,
+                },
+                "p115": {"strm_url_prefix": "http://entry.test"},
+            },
+        )
+        monkeypatch.setattr(main, "_port_in_use", lambda *args: False)
+        monkeypatch.setattr(main, "Config", lambda **kwargs: SimpleNamespace())
+        monkeypatch.setattr(main, "Server", lambda config: server)
+        monkeypatch.setattr(main, "threading", SimpleNamespace(Thread=_Thread))
+        monkeypatch.setattr(main, "_wait_for_server_started", lambda *args: False)
+        monkeypatch.setattr(main, "_stop_server", lambda *args: False)
+        monkeypatch.setattr(main, "set_emby_status", statuses.append)
+
+        assert main._start_emby() is False
+        assert main.EMBY_SERVER is server
+        assert isinstance(main.EMBY_THREAD, _Thread)
+        assert statuses == [False]
+
+
 class TestApplyPinRules:
 
     def test_no_rules(self):

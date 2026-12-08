@@ -23,6 +23,8 @@ def main():
         "windows_tray",
         "httpx",
         "websockets",
+        "aiohttp",
+        "magnet2torrent",
         "p115client",
         "p115cipher",
         "p115pickcode",
@@ -46,6 +48,8 @@ def main():
         "--collect-all", "uvicorn",
         "--collect-all", "full_strm_sync",
         "--collect-submodules", "p115client",
+        "--copy-metadata", "p115client",
+        "--copy-metadata", "full_strm_sync",
         "--noconsole",
         "--noconfirm",
     ]

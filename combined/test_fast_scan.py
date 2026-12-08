@@ -274,3 +274,61 @@ def test_root_dir_entry_skipped():
 
     results, _ = _run(handler)
     assert results[0]["path"] == "/Media/top.mkv"
+
+
+def test_duplicate_dir_page_raises():
+    def handler(endpoint, nth):
+        if endpoint == "files":
+            return {"state": True, "count": 1, "data": [
+                {"cid": "200", "n": "a.mkv", "s": "1", "pc": "ab12"},
+            ]}
+        return {"state": True, "data": {
+            "list": [{"fid": "200", "fn": "Movie", "pid": "100"}],
+            "has_next_page": True,
+        }}
+
+    with pytest.raises(FastScanUnavailable, match="目录表分页无进展"):
+        _run(handler)
+
+
+def test_duplicate_dir_fid_across_pages_raises():
+    def handler(endpoint, nth):
+        if endpoint == "files":
+            return {"state": True, "count": 1, "data": [
+                {"cid": "200", "n": "a.mkv", "s": "1", "pc": "ab12"},
+            ]}
+        if nth == 2:
+            return {"state": True, "data": {
+                "list": [{"fid": "200", "fn": "Movie", "pid": "100"}],
+                "has_next_page": True,
+            }}
+        return {"state": True, "data": {
+            "list": [
+                {"fid": "200", "fn": "Movie", "pid": "100"},
+                {"fid": "300", "fn": "TV", "pid": "100"},
+            ],
+            "has_next_page": True,
+        }}
+
+    with pytest.raises(FastScanUnavailable, match="跨页出现重复 fid"):
+        _run(handler)
+
+
+def test_dir_map_cancellation_stops_pagination():
+    cancelled = Event()
+
+    def handler(endpoint, nth):
+        if endpoint == "files":
+            return {"state": True, "count": 1, "data": [
+                {"cid": "200", "n": "a.mkv", "s": "1", "pc": "ab12"},
+            ]}
+        cancelled.set()
+        return {"state": True, "data": {
+            "list": [{"fid": "200", "fn": "Movie", "pid": "100"}],
+            "has_next_page": True,
+        }}
+
+    results, wrapper = _run(handler, cancellation=cancelled)
+
+    assert results == []
+    assert len(wrapper.calls) == 2

@@ -1,13 +1,10 @@
 """
-工程脚本测试：校验本地 wheel 安装策略与中文文件名 SHA256 输出
+工程脚本测试：校验本地 wheel 哈希锁策略与中文文件名 SHA256 输出
 """
 import hashlib
 import importlib.util
 import json
-import subprocess
 from pathlib import Path
-
-import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 SCRIPT_PATH = SCRIPTS_DIR / "install_local_wheels.py"
@@ -46,50 +43,56 @@ def _coverage_file(tmp_path: Path, total: float, module_percent: float) -> Path:
     return path
 
 
-def test_incompatible_required_wheel_is_skipped(tmp_path, monkeypatch):
-    """跨平台 wheel 应跳过且不调用 pip"""
-    (tmp_path / "demo-1.0-py3-none-win_amd64.whl").touch()
+def _write_locked_wheel(tmp_path: Path, filename: str) -> Path:
+    """写入带哈希锁与 SHA-256 清单的 wheel 夹具"""
+    wheel = tmp_path / filename
+    wheel.write_bytes(b"wheel")
+    name, version, _build, _tags = installer.parse_wheel_filename(filename)
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    (tmp_path / "requirements.lock").write_text(
+        f"{name}=={version} \\\n    --hash=sha256:{digest}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "SHA256SUMS").write_text(
+        f"{digest}  {filename}\n",
+        encoding="utf-8",
+    )
+    return wheel
+
+
+def test_incompatible_wheel_is_verified_and_skipped(tmp_path, monkeypatch, capsys):
+    """跨平台 wheel 应先完成哈希校验再跳过安装"""
+    _write_locked_wheel(tmp_path, "demo-1.0-py3-none-win_amd64.whl")
     supported = next(iter(installer.parse_wheel_filename("demo-1.0-py3-none-any.whl")[3]))
     monkeypatch.setattr(installer, "sys_tags", lambda: {supported})
-    monkeypatch.setattr(
-        installer.subprocess,
-        "run",
-        lambda *_args, **_kwargs: pytest.fail("跨平台 wheel 不应安装"),
-    )
-    assert installer.install_local_wheels(tmp_path) == 0
+
+    assert installer.verify_local_wheels(tmp_path, [tmp_path / "requirements.lock"]) == 1
+    assert "SKIP platform: demo-1.0-py3-none-win_amd64.whl" in capsys.readouterr().out
 
 
-def test_optional_wheel_failure_is_skipped(tmp_path, monkeypatch):
-    """可选 wheel 安装失败应跳过"""
-    (tmp_path / "full_strm_sync-0.1.6-py3-none-any.whl").touch()
-    monkeypatch.setattr(
-        installer.subprocess,
-        "run",
-        lambda *_args, **_kwargs: subprocess.CompletedProcess([], 1, "", "failed"),
-    )
-    assert installer.install_local_wheels(tmp_path) == 0
-
-
-def test_required_wheel_failure_aborts(tmp_path, monkeypatch):
-    """当前平台必需 wheel 安装失败应中止"""
+def test_missing_manifest_aborts(tmp_path):
+    """缺少 SHA-256 清单时应中止"""
     (tmp_path / "p115client-1.0-py3-none-any.whl").touch()
-    monkeypatch.setattr(
-        installer.subprocess,
-        "run",
-        lambda *_args, **_kwargs: subprocess.CompletedProcess([], 1, "", "failed"),
-    )
+
     assert installer.install_local_wheels(tmp_path) == 1
 
 
-def test_required_wheel_success_continues(tmp_path, monkeypatch):
-    """当前平台必需 wheel 安装成功应继续"""
-    (tmp_path / "p115client-1.0-py3-none-any.whl").touch()
-    monkeypatch.setattr(
-        installer.subprocess,
-        "run",
-        lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, "", ""),
+def test_manifest_hash_mismatch_aborts(tmp_path):
+    """wheel 内容与清单哈希不符时应中止"""
+    wheel = _write_locked_wheel(tmp_path, "p115client-1.0-py3-none-any.whl")
+    (tmp_path / "SHA256SUMS").write_text(
+        f"{'0' * 64}  {wheel.name}\n",
+        encoding="utf-8",
     )
-    assert installer.install_local_wheels(tmp_path) == 0
+
+    assert installer.install_local_wheels(tmp_path) == 1
+
+
+def test_locked_wheel_success_continues(tmp_path):
+    """清单与哈希锁一致的 wheel 应通过校验"""
+    _write_locked_wheel(tmp_path, "p115client-1.0-py3-none-any.whl")
+
+    assert installer.verify_local_wheels(tmp_path, [tmp_path / "requirements.lock"]) == 1
 
 
 def test_write_sha256_supports_chinese_filename(tmp_path):

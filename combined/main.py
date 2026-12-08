@@ -7,6 +7,8 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from hmac import compare_digest
+from importlib import import_module
+from importlib.metadata import version as distribution_version
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -239,12 +241,14 @@ def _start_emby() -> bool:
         from config_manager import config_manager as cm
 
         pin_rules = cm.parse_pin_rules(config.get("pin_rules", ""))
+        p115_config = cm.get().get("p115", {})
         app = create_app(
             emby_host=emby_host,
             pin_rules=pin_rules,
             external_player_url=config.get("external_player_url", False),
             external_player_list=config.get("external_player_list", []),
             playback_mode=config.get("playback_mode", "disabled"),
+            redirect_url_prefix=p115_config.get("strm_url_prefix", ""),
         )
         try:
             if _port_in_use(config.get("proxy_host", "0.0.0.0"), int(config.get("proxy_port", 8097))):
@@ -261,7 +265,10 @@ def _start_emby() -> bool:
             EMBY_THREAD = thread
             thread.start()
             if not _wait_for_server_started(server, thread):
-                _stop_server(server, thread, "Emby")
+                if not _stop_server(server, thread, "Emby"):
+                    set_emby_status(False)
+                    logger.error("Emby 代理启动失败且停止未确认，保留服务句柄")
+                    return False
                 EMBY_SERVER = None
                 EMBY_THREAD = None
                 set_emby_status(False)
@@ -278,7 +285,10 @@ def _start_emby() -> bool:
         except Exception as e:
             logger.error("Emby 代理启动失败: %s", e, exc_info=True)
             if EMBY_SERVER is not None:
-                _stop_server(EMBY_SERVER, EMBY_THREAD, "Emby")
+                if not _stop_server(EMBY_SERVER, EMBY_THREAD, "Emby"):
+                    set_emby_status(False)
+                    logger.error("Emby 代理启动失败且停止未确认，保留服务句柄")
+                    return False
             EMBY_SERVER = None
             EMBY_THREAD = None
             set_emby_status(False)
@@ -350,7 +360,10 @@ def _start_p115() -> bool:
             P115_REDIRECT_THREAD = thread
             thread.start()
             if not _wait_for_server_started(server, thread):
-                _stop_server(server, thread, "P115 Redirect")
+                if not _stop_server(server, thread, "P115 Redirect"):
+                    set_p115_status(False)
+                    logger.error("P115 302 跳转服务启动失败且停止未确认，保留服务句柄和客户端")
+                    return False
                 P115_REDIRECT_SERVER = None
                 P115_REDIRECT_THREAD = None
                 if P115_REDIRECT_SERVICE is not None:
@@ -370,7 +383,12 @@ def _start_p115() -> bool:
         except Exception as e:
             logger.error("P115 302 跳转服务启动失败: %s", e, exc_info=True)
             if P115_REDIRECT_SERVER is not None:
-                _stop_server(P115_REDIRECT_SERVER, P115_REDIRECT_THREAD, "P115 Redirect")
+                if not _stop_server(
+                    P115_REDIRECT_SERVER, P115_REDIRECT_THREAD, "P115 Redirect"
+                ):
+                    set_p115_status(False)
+                    logger.error("P115 302 跳转服务启动失败且停止未确认，保留服务句柄和客户端")
+                    return False
             P115_REDIRECT_SERVER = None
             P115_REDIRECT_THREAD = None
             if P115_REDIRECT_SERVICE is not None:
@@ -390,7 +408,7 @@ def _restart_p115() -> bool:
     with _service_lock:
         logger.info("正在重启 P115 服务...")
         if not _stop_p115_redirect():
-            _teardown_p115_client()
+            logger.error("P115 服务停止未确认，取消重启并保留现有客户端")
             return False
         config_manager.load()
         return _start_p115()
@@ -526,6 +544,39 @@ def _run_admin():
     ADMIN_SERVER.run()
 
 
+def _run_sdk_smoke() -> None:
+    """
+    执行冻结 exe 内的 SDK 版本、依赖导入与客户端封装冒烟
+
+    :return None:
+    """
+    expected_versions = {"p115client": "0.0.9.8", "full-strm-sync": "0.1.6"}
+    actual_versions = {
+        name: distribution_version(name) for name in expected_versions
+    }
+    for name, expected in expected_versions.items():
+        if actual_versions[name] != expected:
+            raise RuntimeError(
+                f"{name} 版本不符: expected={expected} actual={actual_versions[name]}"
+            )
+    for module_name in ("p115client", "full_strm_sync", "magnet2torrent", "aiohttp"):
+        import_module(module_name)
+
+    from p115_client_wrapper import P115ClientWrapper
+
+    wrapper = P115ClientWrapper("UID=1;CID=1;SEID=1")
+    try:
+        if not wrapper.is_ready():
+            raise RuntimeError("P115ClientWrapper 未能初始化真实 SDK")
+    finally:
+        wrapper.close()
+    print(
+        "SDK smoke OK: "
+        f"p115client={actual_versions['p115client']} "
+        f"full_strm_sync={actual_versions['full-strm-sync']}"
+    )
+
+
 def _run_rust_smoke() -> None:
     """
     执行冻结 exe 内的 Rust 模块契约冒烟
@@ -565,7 +616,11 @@ def main():
     parser = argparse.ArgumentParser(description="115网盘STRM生成与302工具")
     parser.add_argument("--no-tray", action="store_true", help="以控制台模式运行（不启动托盘）")
     parser.add_argument("--rust-smoke", action="store_true", help="验证 Rust 加速模块后退出")
+    parser.add_argument("--sdk-smoke", action="store_true", help="验证真实 SDK 依赖与客户端封装后退出")
     args = parser.parse_args()
+    if args.sdk_smoke:
+        _run_sdk_smoke()
+        return
     if args.rust_smoke:
         _run_rust_smoke()
         return

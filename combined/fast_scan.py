@@ -92,7 +92,11 @@ def iter_files_fast(
     if cancellation is not None and cancellation.is_set():
         return []
     dir_pickcode = _derive_root_pickcode(root_cid, entries)
-    dir_map = _fetch_dir_map(client_wrapper, dir_pickcode, root_cid)
+    dir_map = _fetch_dir_map(
+        client_wrapper, dir_pickcode, root_cid, cancellation=cancellation
+    )
+    if dir_map is None or (cancellation is not None and cancellation.is_set()):
+        return []
     path_of = _build_path_getter(root_cid, dir_map)
 
     root_prefix = root_pan_path.rstrip("/")
@@ -237,20 +241,26 @@ def _fetch_dir_map(
     client_wrapper: Any,
     dir_pickcode: str,
     root_cid: int,
-) -> Dict[str, Tuple[str, str]]:
+    cancellation: Optional[Event] = None,
+) -> Optional[Dict[str, Tuple[str, str]]]:
     """
     翻完递归目录表，构建 目录cid -> (目录名, 父目录cid) 映射
 
     :param client_wrapper (Any): P115ClientWrapper 实例
     :param dir_pickcode (str): 同步根目录 pickcode
     :param root_cid (int): 同步根目录 cid
+    :param cancellation (Event): 取消信号，置位后停止分页并返回 None
 
-    :return Dict: 目录映射（含根节点自身占位）
+    :return Dict: 目录映射（含根节点自身占位），取消时返回 None
 
-    :raises FastScanUnavailable: 请求失败、结构异常或页数超限
+    :raises FastScanUnavailable: 请求失败、结构异常、重复页或页数超限
     """
     dir_map: Dict[str, Tuple[str, str]] = {str(root_cid): ("", "")}
+    seen_fids: set = set()
+    seen_page_fingerprints: set = set()
     for page_no in range(1, MAX_DIRS_PAGES + 1):
+        if cancellation is not None and cancellation.is_set():
+            return None
         data = _scan_get(
             client_wrapper,
             "downfolders",
@@ -260,6 +270,8 @@ def _fetch_dir_map(
                 "per_page": str(DIRS_PAGE_SIZE),
             },
         )
+        if cancellation is not None and cancellation.is_set():
+            return None
         payload = data.get("data")
         if not isinstance(payload, dict):
             raise FastScanUnavailable(f"目录表结构异常: data={type(payload).__name__}")
@@ -271,23 +283,46 @@ def _fetch_dir_map(
             raise FastScanUnavailable("目录表 has_next_page 字段异常")
         if has_next_page and not listing:
             raise FastScanUnavailable("目录表空页仍声明存在下一页")
+        page_entries: List[Tuple[str, str, str]] = []
+        page_fids: List[str] = []
         for item in listing:
             if not isinstance(item, dict):
                 raise FastScanUnavailable("目录表包含非对象条目")
             fid = str(item.get("fid") or "")
             if not fid:
                 raise FastScanUnavailable("目录表条目缺少 fid")
-            if fid == str(root_cid):
-                continue
             name = str(item.get("fn") or "")
             parent = str(item.get("pid") or "")
+            page_entries.append((fid, name, parent))
+            if fid == str(root_cid):
+                continue
+            page_fids.append(fid)
             if not name or not parent:
                 raise FastScanUnavailable("目录表条目缺少 fn/pid")
-            previous = dir_map.get(fid)
-            current = (name, parent)
-            if previous is not None and previous != current:
-                raise FastScanUnavailable(f"目录表 cid={fid} 出现冲突映射")
-            dir_map[fid] = current
+        fingerprint = tuple(sorted(page_entries))
+        if fingerprint in seen_page_fingerprints:
+            raise FastScanUnavailable(
+                f"目录表分页无进展: page={page_no} 重复页，降级逐目录遍历"
+            )
+        if len(page_fids) != len(set(page_fids)):
+            raise FastScanUnavailable("目录表页内出现重复 fid，降级逐目录遍历")
+        new_fid_count = 0
+        for fid in page_fids:
+            if fid in seen_fids:
+                raise FastScanUnavailable(
+                    f"目录表跨页出现重复 fid={fid}，降级逐目录遍历"
+                )
+            seen_fids.add(fid)
+            new_fid_count += 1
+        for fid, name, parent in page_entries:
+            if fid == str(root_cid):
+                continue
+            dir_map[fid] = (name, parent)
+        seen_page_fingerprints.add(fingerprint)
+        if has_next_page and new_fid_count == 0:
+            raise FastScanUnavailable(
+                f"目录表分页无进展: page={page_no} 无新目录，降级逐目录遍历"
+            )
         if not has_next_page:
             return dir_map
     raise FastScanUnavailable(f"目录表页数超过上限 {MAX_DIRS_PAGES}")

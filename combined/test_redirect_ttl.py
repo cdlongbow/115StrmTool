@@ -126,6 +126,24 @@ def test_internal_client_ip_header_requires_loopback_peer():
     assert RedirectService._real_client_ip(request) == "192.168.1.60"
 
 
+def test_internal_client_ip_header_accepts_shared_service_token():
+    from redirect_service import RedirectService
+    from utils import get_internal_service_token
+
+    request = SimpleNamespace(
+        headers={
+            "x-strm-client-ip": "192.168.1.50",
+            "x-strm-internal-token": get_internal_service_token(),
+        },
+        client=SimpleNamespace(host="192.168.1.10"),
+    )
+    assert RedirectService._real_client_ip(request) == "192.168.1.50"
+
+    request.headers["x-strm-internal-token"] = "wrong-token"
+    request.headers["x-forwarded-for"] = "192.168.1.60"
+    assert RedirectService._real_client_ip(request) == "192.168.1.60"
+
+
 def test_ttl_capped_at_default():
     svc = _build_service(int(time.time()) + 86400)
     r1, _ = _request_twice(svc)

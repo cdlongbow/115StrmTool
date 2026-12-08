@@ -6,12 +6,38 @@ from asyncio import Lock, shield
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from functools import wraps
+from hmac import compare_digest
 from inspect import iscoroutinefunction
+from secrets import token_urlsafe
 from threading import Lock as ThreadLock
 from time import monotonic, sleep
 from typing import Any, AsyncIterator, Callable, Dict, Optional, Tuple
 
 from logger import logger
+
+_INTERNAL_SERVICE_TOKEN = token_urlsafe(32)
+
+
+def get_internal_service_token() -> str:
+    """
+    获取进程内服务间共享凭据
+
+    :return str: 当前进程的随机内部服务凭据
+    """
+    return _INTERNAL_SERVICE_TOKEN
+
+
+def is_internal_service_token_valid(token: str) -> bool:
+    """
+    校验内部服务共享凭据
+
+    :param token (str): 请求提供的内部服务凭据
+
+    :return bool: 凭据非空且与进程内共享凭据一致时返回 True
+    """
+    return bool(token) and compare_digest(
+        token.encode("utf-8"), _INTERNAL_SERVICE_TOKEN.encode("utf-8")
+    )
 
 
 class AsyncTtlCache:
@@ -290,6 +316,7 @@ SENSITIVE_REQUEST_HEADERS = frozenset(
         "x-emby-token",
         "x-emby-authorization",
         "x-admin-token",
+        "x-strm-internal-token",
         "referer",
         "origin",
         "if-range",

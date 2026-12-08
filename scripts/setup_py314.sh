@@ -19,8 +19,10 @@ done
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+python3 scripts/install_local_wheels.py combined/wheels
+
 # 安装 uv 到系统（--break-system-packages 规避 PEP 668 限制）
-pip install --break-system-packages -q uv
+python3 -m pip install --break-system-packages -q uv
 
 # 下载并安装 uv 托管的 CPython 3.14
 uv python install 3.14
@@ -35,13 +37,15 @@ uv pip install --python "$VENV_DIR/bin/python" \
     --require-hashes \
     -r combined/requirements-dev.lock
 
-# full_strm_sync 不在 PyPI，使用仓库内 cp314 轮包
+# full_strm_sync 不在 PyPI，使用独立哈希锁安装仓库内对应平台轮包
 uv pip install --python "$VENV_DIR/bin/python" \
     --find-links "$REPO_ROOT/combined/wheels" \
-    "full_strm_sync==0.1.6"
+    --require-hashes \
+    -r combined/requirements-rust.lock
 
 "$VENV_DIR/bin/python" -c "import sys; assert sys.version_info[:2] == (3, 14), sys.version"
 uv pip check --python "$VENV_DIR/bin/python"
+"$VENV_DIR/bin/python" "$REPO_ROOT/scripts/smoke_sdk_contract.py"
 
 echo
 echo "Python 3.14 环境已就绪: $VENV_DIR"

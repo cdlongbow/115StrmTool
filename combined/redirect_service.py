@@ -1,8 +1,9 @@
+from contextlib import asynccontextmanager
 from hashlib import sha256
 from ipaddress import ip_address
 from json import dumps as json_dumps
 from time import time
-from typing import Dict, Optional, Set, Tuple
+from typing import AsyncIterator, Dict, Optional, Set, Tuple
 from urllib.parse import quote, unquote, urlsplit
 
 import asyncio
@@ -18,6 +19,7 @@ from utils import (
     AsyncTtlCache,
     PlaybackLogDeduper,
     describe_media_url,
+    is_internal_service_token_valid,
     media_diag_enabled,
 )
 
@@ -41,6 +43,8 @@ class RedirectService:
         self._same_playback_dir_override = same_playback_dir
         self._copy_dir_pids: Dict[str, int] = {}
         self._pending_cleanup: Set[str] = set()
+        self._cleanup_tasks: Set[asyncio.Task] = set()
+        self._deleting_copies: Set[str] = set()
         self._inflight_sessions: Dict[str, Dict[str, int]] = {}
         self._playback_log_deduper = PlaybackLogDeduper()
 
@@ -99,38 +103,123 @@ class RedirectService:
             return None
         return copied
 
+    def _copy_cache_ttl(self) -> float:
+        """
+        计算副本直链允许的最大缓存时间，为清理任务预留一秒安全余量
+
+        :return float: 副本直链缓存秒数，清理窗口不足一秒时不缓存
+        """
+        return max(0.0, COPY_CLEANUP_DELAY - 1.0)
+
+    async def _delete_copy(self, pickcode: str) -> None:
+        """
+        删除单个多端播放副本并释放清理引用
+
+        :param pickcode (str): 副本 pickcode
+        """
+        self._deleting_copies.add(pickcode)
+        try:
+            await asyncio.to_thread(self._client.delete_file, pickcode)
+        except Exception:
+            logger.warning(
+                "【302跳转服务】清理多端播放副本失败: %s",
+                pickcode,
+                exc_info=True,
+            )
+        finally:
+            self._deleting_copies.discard(pickcode)
+            self._pending_cleanup.discard(pickcode)
+
+    def _on_cleanup_done(self, task: asyncio.Task) -> None:
+        """
+        回收已完成的副本清理任务并记录异常
+
+        :param task (asyncio.Task): 已完成的清理任务
+        """
+        self._cleanup_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("【302跳转服务】副本清理任务异常", exc_info=exc)
+
     def _schedule_copy_cleanup(self, pickcode: str) -> None:
         """
         延迟清理多端播放副本，避免长期占用网盘空间；同一副本在清理完成前只调度一次
 
         :param pickcode (str): 副本 pickcode
         """
-        refs = self._pending_cleanup
-        if pickcode in refs:
+        if pickcode in self._pending_cleanup:
             return
-        refs.add(pickcode)
+        self._pending_cleanup.add(pickcode)
 
-        async def _cleanup():
-            try:
-                await asyncio.sleep(COPY_CLEANUP_DELAY)
-                await asyncio.to_thread(self._client.delete_file, pickcode)
-            finally:
-                refs.discard(pickcode)
+        async def _cleanup() -> None:
+            await asyncio.sleep(COPY_CLEANUP_DELAY)
+            await self._delete_copy(pickcode)
 
         try:
-            asyncio.create_task(_cleanup())
+            task = asyncio.create_task(_cleanup())
         except RuntimeError:
-            refs.discard(pickcode)
+            self._pending_cleanup.discard(pickcode)
             logger.warning("【302跳转服务】无法调度副本清理: %s", pickcode)
+            return
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._on_cleanup_done)
+
+    async def aclose(self) -> None:
+        """
+        取消并等待副本清理任务，补删尚未清理的副本后释放去重状态
+        """
+        pending = set(self._pending_cleanup)
+        tasks = [task for task in self._cleanup_tasks if not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for pickcode in pending:
+            if pickcode in self._pending_cleanup and pickcode not in self._deleting_copies:
+                await self._delete_copy(pickcode)
+        self._cleanup_tasks.clear()
+        self._playback_log_deduper.clear()
 
     def close(self) -> None:
         """
-        释放跳转服务播放日志去重状态
+        同步兜底关闭：取消已知任务并补删副本，释放播放日志去重状态
         """
+        for task in list(self._cleanup_tasks):
+            task.cancel()
+        for pickcode in list(self._pending_cleanup):
+            if pickcode in self._deleting_copies:
+                continue
+            try:
+                self._client.delete_file(pickcode)
+            except Exception:
+                logger.warning(
+                    "【302跳转服务】关闭时清理多端播放副本失败: %s",
+                    pickcode,
+                    exc_info=True,
+                )
+            else:
+                self._pending_cleanup.discard(pickcode)
+        self._cleanup_tasks.clear()
         self._playback_log_deduper.clear()
 
     def create_app(self) -> FastAPI:
-        app = FastAPI(title="115 STRM 302 跳转服务")
+        @asynccontextmanager
+        async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+            """
+            跳转服务关闭时取消并等待清理任务，补删残留副本
+
+            :param app (FastAPI): 当前跳转服务应用
+
+            :yields None: 服务运行上下文
+            """
+            try:
+                yield
+            finally:
+                await self.aclose()
+
+        app = FastAPI(title="115 STRM 302 跳转服务", lifespan=lifespan)
 
         @app.api_route(DOWNLOAD_API_PATH, methods=["GET", "HEAD", "POST"])
         async def redirect_url_endpoint(request: Request):
@@ -161,22 +250,27 @@ class RedirectService:
     def _cache_key(self, pickcode: str, session_key: str) -> str:
         return f"{pickcode}:{session_key}"
 
-    def _session_key(self, request: Request, user_agent: str) -> str:
+    def _session_key(
+        self, request: Request, user_agent: str, same_playback: bool = True
+    ) -> str:
         """
-        构造设备会话与 UA 组合的稳定缓存键
+        构造缓存会话键；多端播放开启时纳入设备会话，关闭时保持 pickcode + UA 行为
 
         :param request (Request): 当前跳转请求
         :param user_agent (str): 请求 UA
+        :param same_playback (bool): 是否按设备会话隔离
 
         :return str: 会话摘要
         """
-        session_id = (
-            request.headers.get("x-strm-session-id")
-            or request.headers.get("x-emby-device-id")
-            or request.headers.get("x-device-id")
-            or self._real_client_ip(request)
-            or "unknown"
-        )
+        session_id = "single"
+        if same_playback:
+            session_id = (
+                request.headers.get("x-strm-session-id")
+                or request.headers.get("x-emby-device-id")
+                or request.headers.get("x-device-id")
+                or self._real_client_ip(request)
+                or "unknown"
+            )
         return self._ua_hash(f"{session_id.strip()}\n{user_agent}")
 
     async def _playback_log_allowed(
@@ -200,6 +294,10 @@ class RedirectService:
         peer = request.client.host if request.client else ""
         internal_ip = request.headers.get("x-strm-client-ip")
         if internal_ip:
+            if is_internal_service_token_valid(
+                request.headers.get("x-strm-internal-token") or ""
+            ):
+                return internal_ip.strip()
             try:
                 if ip_address(peer).is_loopback:
                     return internal_ip.strip()
@@ -230,7 +328,10 @@ class RedirectService:
                 content={"code": -1, "msg": "Missing or invalid pickcode", "data": None},
             )
 
-        session_key = self._session_key(request, user_agent)
+        same_playback, _ = self._get_same_playback()
+        session_key = self._session_key(
+            request, user_agent, same_playback=same_playback
+        )
         inflight = self._inflight_sessions.setdefault(pickcode, {})
         concurrent_other_session = any(
             key != session_key and count > 0 for key, count in inflight.items()
@@ -276,7 +377,11 @@ class RedirectService:
             async with self._cache.lock:
                 cached = None if force_refresh else self._cache.get(ckey)
             if cached:
-                cached_url, cached_fname = cached
+                if len(cached) == 3:
+                    cached_url, cached_fname, cached_copy_ttl = cached
+                else:
+                    cached_url, cached_fname = cached
+                    cached_copy_ttl = None
                 if await self._playback_log_allowed(
                     "cache_hit_debug", pickcode, client_ip
                 ):
@@ -292,9 +397,15 @@ class RedirectService:
                             "【302跳转服务】签发诊断: 缓存命中 pickcode=%s url=%s ua=%s",
                             pickcode, describe_media_url(cached_url), user_agent[:60],
                         )
-                return self._build_302(cached_url, pickcode, cached_fname)
+                return self._build_302(
+                    cached_url,
+                    pickcode,
+                    cached_fname,
+                    copy_cache_ttl=cached_copy_ttl,
+                )
 
             post_pickcode = pickcode
+            copy_cache_ttl: Optional[float] = None
             same_playback, copy_dir = self._get_same_playback()
             if same_playback:
                 async with self._cache.lock:
@@ -303,6 +414,7 @@ class RedirectService:
                     copied = await self._create_copy(pickcode, copy_dir)
                     if copied:
                         post_pickcode = copied
+                        copy_cache_ttl = self._copy_cache_ttl()
                         logger.info(
                             "【302跳转服务】多端播放创建副本: pickcode=%s copy=%s ip=%s",
                             pickcode, copied, client_ip,
@@ -341,9 +453,15 @@ class RedirectService:
                 else CACHE_TTL_DEFAULT
             )
             ttl = min(CACHE_TTL_DEFAULT, remaining)
+            if copy_cache_ttl is not None:
+                ttl = min(ttl, copy_cache_ttl)
             if ttl > 0:
                 async with self._cache.lock:
-                    self._cache.put(ckey, (download_url, file_name), ttl=ttl)
+                    self._cache.put(
+                        ckey,
+                        (download_url, file_name, copy_cache_ttl),
+                        ttl=ttl,
+                    )
             else:
                 logger.warning(
                     "【302跳转服务】下载地址剩余有效期过短（可能已过期），仍按原样返回且不缓存: "
@@ -366,9 +484,20 @@ class RedirectService:
                         pickcode, describe_media_url(download_url), ttl,
                         user_agent[:60], force_refresh,
                     )
-            return self._build_302(download_url, pickcode, file_name)
+            return self._build_302(
+                download_url,
+                pickcode,
+                file_name,
+                copy_cache_ttl=copy_cache_ttl,
+            )
 
-    def _build_302(self, url: str, pickcode: str, file_name: str = "") -> Response:
+    def _build_302(
+        self,
+        url: str,
+        pickcode: str,
+        file_name: str = "",
+        copy_cache_ttl: Optional[float] = None,
+    ) -> Response:
         if not file_name:
             file_name = pickcode
         file_name = file_name.replace('"', "").replace("\r", "").replace("\n", "")
@@ -377,16 +506,20 @@ class RedirectService:
             content_disposition = f'attachment; filename="{file_name}"'
         except UnicodeEncodeError:
             encoded_filename = quote(file_name, safe="")
-            content_disposition = f"attachment; filename*=UTF-8\'\'{encoded_filename}"
+            content_disposition = f"attachment; filename*=UTF-8''{encoded_filename}"
+        headers = {
+            "Location": url,
+            "Content-Disposition": content_disposition,
+        }
+        if copy_cache_ttl is not None:
+            headers["X-STRM-Copy-Cache-TTL"] = str(copy_cache_ttl)
         return Response(
             status_code=302,
-            headers={
-                "Location": url,
-                "Content-Disposition": content_disposition,
-            },
+            headers=headers,
             media_type="application/json; charset=utf-8",
             content=json_dumps({"status": "redirecting", "url": url}),
         )
+
 
     def _extract_pickcode_from_path(self, path: str, request: Request) -> Optional[str]:
         pickcode = request.query_params.get("pickcode")

@@ -2,6 +2,7 @@ import json
 import math
 import queue
 import re
+import tempfile
 import threading
 from os import name as os_name
 from pathlib import Path, PurePosixPath
@@ -245,21 +246,120 @@ def _local_path_key(path: Path) -> str:
     return str(path).replace("\\", "/").rstrip("/").casefold()
 
 
-def _strm_has_pickcode(strm_path: Path, pickcode: str) -> bool:
+def _pan_path_key(path: str) -> str:
     """
-    校验既有 STRM 是否确实指向指定 pickcode
+    归一化网盘路径，供映射归属与祖先关系判断使用
+
+    :param path (str): 网盘路径
+
+    :return str: 以单个斜杠开头的规范化路径
+    """
+    return "/" + "/".join(part for part in path.split("/") if part)
+
+
+def _is_pan_path_within(path: str, root: str) -> bool:
+    """
+    判断网盘路径是否位于指定根目录内
+
+    :param path (str): 待判断网盘路径
+    :param root (str): 网盘根目录
+
+    :return bool: 路径等于根目录或位于其下时为 True
+    """
+    path_key = _pan_path_key(path)
+    root_key = _pan_path_key(root)
+    return path_key == root_key or path_key.startswith(root_key.rstrip("/") + "/")
+
+
+def _record_owner_root(record: Dict[str, Any], mapping_roots: set) -> Optional[str]:
+    """
+    查找记录所属的最深层启用映射根
+
+    :param record (Dict): 文件记录
+    :param mapping_roots (set): 启用映射的网盘根集合
+
+    :return str: 最深层映射根，无法归属时返回 None
+    """
+    record_path = str(record.get("pan_path") or "")
+    candidates = [
+        root for root in mapping_roots if _is_pan_path_within(record_path, root)
+    ]
+    if candidates:
+        return max(candidates, key=lambda root: len(_pan_path_key(root)))
+    parent_id = str(record.get("parent_id") or "")
+    if parent_id:
+        for root in mapping_roots:
+            if _pan_path_key(parent_id) == _pan_path_key(root):
+                return root
+    return None
+
+
+def _cleanup_roots_for_mappings(
+    path_mappings: List[Dict[str, str]], scanned_roots: set, failed_roots: set
+) -> List[str]:
+    """
+    生成本轮可清理的去重网盘根列表
+
+    :param path_mappings (List): 同步路径映射
+    :param scanned_roots (set): 整根扫描成功的网盘根集合
+    :param failed_roots (set): 扫描失败的网盘根集合
+
+    :return List: 已扫描且未失败后代根覆盖的网盘根列表
+    """
+    roots: List[str] = []
+    seen: set = set()
+    for mapping in path_mappings:
+        if mapping.get("enabled") is False:
+            continue
+        root = mapping.get("from", "")
+        if not root or root in seen:
+            continue
+        seen.add(root)
+        if root not in scanned_roots:
+            continue
+        if any(_is_pan_path_within(failed_root, root) for failed_root in failed_roots):
+            continue
+        roots.append(root)
+    return roots
+
+
+def _strm_has_pickcode(
+    strm_path: Path, pickcode: str, expected_url_prefix: str = ""
+) -> bool:
+    """
+    校验既有 STRM 是否确实指向指定 pickcode 与配置跳转地址
 
     :param strm_path (Path): STRM 文件路径
     :param pickcode (str): 期望 pickcode
+    :param expected_url_prefix (str): 配置的跳转服务前缀，为空时仅校验 URL 与 pickcode
 
-    :return bool: 文件内容包含匹配的 pickcode 参数时为 True
+    :return bool: URL 合法且 pickcode 匹配时为 True
     """
     try:
         content = strm_path.read_text(encoding="utf-8").strip()
-        query = parse_qs(urlsplit(content).query)
+        parsed = urlsplit(content)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            return False
+        query = parse_qs(parsed.query)
+        if pickcode not in query.get("pickcode", []):
+            return False
+        if expected_url_prefix:
+            expected = urlsplit(expected_url_prefix)
+            if expected.scheme.lower() not in {"http", "https"} or not expected.netloc:
+                return False
+            if (parsed.scheme.lower(), parsed.netloc.lower()) != (
+                expected.scheme.lower(),
+                expected.netloc.lower(),
+            ):
+                return False
+            expected_path = expected.path.rstrip("/") + (
+                "/api/v1/plugin/P115StrmHelper/redirect_url"
+            )
+            if parsed.path != expected_path:
+                return False
     except (OSError, UnicodeError, ValueError):
         return False
-    return pickcode in query.get("pickcode", [])
+    return True
 
 
 def _rename_root(old_dir: Path, new_dir: Path) -> Tuple[Path, Path]:
@@ -455,16 +555,29 @@ class StrmGenerator:
 
         :return bool: STRM 与全部合格附属文件删除成功时为 True
         """
+        if self._cancel_flag.is_set():
+            return False
         try:
             self._assert_local_containment(strm_path)
         except ValueError as e:
             logger.warning("保留越界 STRM 文件 %s: %s", strm_path, e)
             return False
-        if strm_path.exists() and not _strm_has_pickcode(strm_path, pickcode):
+        if strm_path.exists() and not _strm_has_pickcode(
+            strm_path, pickcode, self._url_prefix
+        ):
             note = f"STRM 归属不符，保留本地文件: {strm_path}"
             logger.warning("%s (expected pickcode=%s)", note, pickcode)
             if note not in self._sync_notes:
                 self._sync_notes.append(note)
+            return False
+        try:
+            sidecar_candidates = list(
+                self._iter_sidecar_candidates(strm_path, file_name)
+            )
+        except OSError as e:
+            logger.warning("枚举附属文件失败，保留媒体记录 %s: %s", strm_path, e)
+            return False
+        if self._cancel_flag.is_set():
             return False
         try:
             strm_path.unlink()
@@ -473,8 +586,10 @@ class StrmGenerator:
         except OSError as e:
             logger.warning("删除 STRM 文件失败 %s: %s", strm_path, e)
             return False
+        if self._cancel_flag.is_set():
+            return False
         logger.info("已删除残留 STRM: %s", strm_path)
-        for sidecar_path in self._iter_sidecar_candidates(strm_path, file_name):
+        for sidecar_path in sidecar_candidates:
             if self._cancel_flag.is_set():
                 return False
             if not self._delete_sidecar_file(sidecar_path):
@@ -501,8 +616,9 @@ class StrmGenerator:
         bases.discard("")
         try:
             entries = list(strm_path.parent.iterdir())
-        except OSError:
-            return
+        except OSError as e:
+            logger.warning("枚举侧车目录失败 %s: %s", strm_path.parent, e)
+            raise
         seen: set = set()
         for entry in entries:
             if entry == strm_path or not self._is_sidecar_candidate(entry, bases):
@@ -583,6 +699,8 @@ class StrmGenerator:
         root_file_count: int,
         seen_pickcodes: set,
         conflicting_paths: set,
+        mapping_roots: Optional[set] = None,
+        failed_roots: Optional[set] = None,
     ) -> Tuple[int, int, bool]:
         """
         按空根二次确认规则清理单个同步根
@@ -592,40 +710,83 @@ class StrmGenerator:
         :param root_file_count (int): 本轮扫描到的文件总数
         :param seen_pickcodes (set): 本轮见到的媒体 pickcode
         :param conflicting_paths (set): 本地路径冲突集合
+        :param mapping_roots (set): 启用映射根集合，用于隔离重叠映射记录
+        :param failed_roots (set): 扫描失败根集合，用于打断祖先根确认链
 
-        :return Tuple: 删除数、失败数、是否因首次空根跳过
+        :return Tuple: 删除数、失败数、是否因确认条件不足跳过
         """
-        records = db.get_active_files_by_parent(pan_path)
+        roots = mapping_roots if mapping_roots is not None else {pan_path}
+        failures = failed_roots if failed_roots is not None else set()
+        if any(_is_pan_path_within(failed_root, pan_path) for failed_root in failures):
+            db.clear_empty_cleanup_pending(pan_path)
+            return 0, 0, True
+        records = [
+            record
+            for record in db.get_active_files_by_parent(pan_path)
+            if _record_owner_root(record, roots) == pan_path
+        ]
         if not records:
             db.clear_empty_cleanup_pending(pan_path)
             return 0, 0, False
-        if root_file_count > 0:
-            db.clear_empty_cleanup_pending(pan_path)
-        elif db.mark_empty_cleanup_pending(pan_path, history_id):
-            note = f"{pan_path} 扫描为空，残留清理待二次确认"
-            logger.info(note)
-            if note not in self._sync_notes:
-                self._sync_notes.append(note)
-            return 0, 0, True
+        if root_file_count == 0:
+            pending = db.get_empty_cleanup_pending(pan_path)
+            if pending is not None and pending["first_sync_id"] == history_id:
+                return 0, 0, True
+            if db.mark_empty_cleanup_pending(pan_path, history_id):
+                note = f"{pan_path} 扫描为空，残留清理待二次确认"
+                logger.info(note)
+                if note not in self._sync_notes:
+                    self._sync_notes.append(note)
+                return 0, 0, True
 
         deleted = 0
         failed = 0
+        cancelled = False
         for record in records:
+            if self._cancel_flag.is_set():
+                cancelled = True
+                break
             if record["pickcode"] in seen_pickcodes:
                 continue
             if _local_path_key(Path(record["local_strm_path"])) in conflicting_paths:
                 continue
-            if self._delete_media_files(
+            cleanup_succeeded = self._delete_media_files(
                 Path(record["local_strm_path"]),
                 record["pickcode"],
                 record.get("file_name", ""),
-            ):
+            )
+            if self._cancel_flag.is_set():
+                if cleanup_succeeded:
+                    db.mark_file_deleted(record["pickcode"])
+                    deleted += 1
+                cancelled = True
+                break
+            if cleanup_succeeded:
                 db.mark_file_deleted(record["pickcode"])
                 deleted += 1
             else:
                 failed += 1
-        db.clear_empty_cleanup_pending(pan_path)
+        if not cancelled and not self._cancel_flag.is_set() and failed == 0:
+            db.clear_empty_cleanup_pending(pan_path)
         return deleted, failed, False
+
+    def _clear_failed_root_pending(
+        self, path_mappings: List[Dict[str, str]], failed_roots: set
+    ) -> None:
+        """
+        清除失败根及其祖先根的待确认状态
+
+        :param path_mappings (List): 同步路径映射
+        :param failed_roots (set): 扫描失败的网盘根集合
+        """
+        roots = {
+            mapping.get("from", "")
+            for mapping in path_mappings
+            if mapping.get("enabled") is not False and mapping.get("from")
+        }
+        for root in roots | failed_roots:
+            if any(_is_pan_path_within(failed_root, root) for failed_root in failed_roots):
+                db.clear_empty_cleanup_pending(root)
 
     def _all_enabled_roots_scanned(
         self, path_mappings: List[Dict[str, str]], scanned_roots: set
@@ -742,30 +903,30 @@ class StrmGenerator:
     def _process_rust_batch(
         self,
         rust_items: List[Dict[str, Any]],
-        files_by_pan_path: Dict[str, Tuple[Path, str, bool]],
+        files_by_candidate: Dict[Any, Tuple[Path, str, bool]],
     ) -> set:
         """
         提交 Rust 批处理并由 Python 完成 STRM 写盘
 
         :param rust_items (List): 提交给 Rust 处理器的文件项列表
-        :param files_by_pan_path (Dict): 网盘路径到本地 STRM 路径、pickcode 与强制覆盖标记的映射
+        :param files_by_candidate (Dict): 候选键到本地 STRM 路径、pickcode 与强制覆盖标记的映射
 
-        :return set: 最终写盘失败的网盘路径集合
+        :return set: 最终写盘失败的候选键集合
         """
         if not rust_items:
             return set()
-        for strm_path, _, _ in files_by_pan_path.values():
+        for strm_path, _, _ in files_by_candidate.values():
             self._assert_local_containment(strm_path)
         processor = self._get_rust_processor()
         if processor is None:
-            return self._backfill_strm_files(files_by_pan_path)
+            return self._backfill_strm_files(files_by_candidate)
         try:
             results = processor.process_batch(json.dumps(rust_items))
         except BaseException as e:
             if isinstance(e, (KeyboardInterrupt, SystemExit)):
                 raise
             logger.error("Rust 批处理失败，回退 Python 逐文件生成: %s", e, exc_info=True)
-            return self._backfill_strm_files(files_by_pan_path)
+            return self._backfill_strm_files(files_by_candidate)
 
         strm_results = getattr(results, "strm_results", []) or []
         download_results = getattr(results, "download_results", []) or []
@@ -778,15 +939,38 @@ class StrmGenerator:
             len(skip_results),
             len(fail_results),
         )
-        success_paths: set = set()
+        candidates_by_path_pickcode: Dict[Tuple[str, str], List[Any]] = {}
+        candidates_by_path: Dict[str, List[Any]] = {}
+        for candidate_key, (_, pickcode, _) in files_by_candidate.items():
+            pan_path = candidate_key[0] if isinstance(candidate_key, tuple) else candidate_key
+            candidates_by_path_pickcode.setdefault((pan_path, pickcode), []).append(
+                candidate_key
+            )
+            candidates_by_path.setdefault(pan_path, []).append(candidate_key)
+        success_candidates: set = set()
+        consumed_candidates: set = set()
         for strm_info in strm_results:
             pan_path = getattr(strm_info, "path_in_pan", "")
-            target = files_by_pan_path.get(pan_path)
-            if target is None:
+            result_pickcode = getattr(strm_info, "pickcode", "")
+            candidates = [
+                candidate_key
+                for candidate_key in candidates_by_path_pickcode.get(
+                    (pan_path, result_pickcode), []
+                )
+                if candidate_key not in consumed_candidates
+            ]
+            if not candidates and result_pickcode:
+                candidates = [
+                    candidate_key
+                    for candidate_key in candidates_by_path.get(pan_path, [])
+                    if candidate_key not in consumed_candidates
+                ]
+            if not candidates:
                 logger.warning("Rust 返回未知 STRM 路径: %s", pan_path)
                 continue
-            strm_path, pickcode, force = target
-            result_pickcode = getattr(strm_info, "pickcode", "")
+            candidate_key = candidates.pop(0)
+            consumed_candidates.add(candidate_key)
+            strm_path, pickcode, force = files_by_candidate[candidate_key]
             if result_pickcode and result_pickcode != pickcode:
                 logger.warning(
                     "Rust STRM pickcode 不一致，使用 Python 映射: path=%s rust=%s python=%s",
@@ -796,7 +980,7 @@ class StrmGenerator:
                 )
             try:
                 if self._ensure_strm_file(strm_path, pickcode, force=force):
-                    success_paths.add(pan_path)
+                    success_candidates.add(candidate_key)
                 else:
                     logger.warning("Rust STRM 写盘目标冲突: %s", strm_path)
             except (OSError, ValueError) as e:
@@ -818,31 +1002,30 @@ class StrmGenerator:
                 "Rust 返回 %d 个附属下载结果，当前继续使用 Python 下载链路",
                 len(download_results),
             )
-        retry_paths = set(files_by_pan_path) - success_paths
+        retry_candidates = set(files_by_candidate) - success_candidates
         return self._backfill_strm_files({
-            path: files_by_pan_path[path]
-            for path in retry_paths
-            if path in files_by_pan_path
+            candidate_key: files_by_candidate[candidate_key]
+            for candidate_key in retry_candidates
         })
 
     def _backfill_strm_files(
-        self, files_by_pan_path: Dict[str, Tuple[Path, str, bool]]
+        self, files_by_candidate: Dict[Any, Tuple[Path, str, bool]]
     ) -> set:
         """
         用 Python 逐文件回填 STRM
 
-        :param files_by_pan_path (Dict): 网盘路径到本地 STRM 路径、pickcode 与强制覆盖标记的映射
+        :param files_by_candidate (Dict): 候选键到本地 STRM 路径、pickcode 与强制覆盖标记的映射
 
-        :return set: 回填失败的网盘路径集合
+        :return set: 回填失败的候选键集合
         """
         failed: set = set()
-        for pan_path, (strm_path, pickcode, force) in files_by_pan_path.items():
+        for candidate_key, (strm_path, pickcode, force) in files_by_candidate.items():
             try:
                 if not self._ensure_strm_file(strm_path, pickcode, force=force):
-                    failed.add(pan_path)
+                    failed.add(candidate_key)
                     logger.warning("回填 STRM 目标冲突，未登记: %s", strm_path)
             except (OSError, ValueError) as e:
-                failed.add(pan_path)
+                failed.add(candidate_key)
                 logger.warning("回填 STRM 失败 %s: %s", strm_path, e)
         return failed
 
@@ -909,6 +1092,7 @@ class StrmGenerator:
 
             all_files = []
             rust_items = []
+            files_by_candidate: Dict[Tuple[str, str], Tuple[Path, str, bool]] = {}
             seen_pickcodes: set = set()
             scanned_roots: set = set()
             failed_roots: set = set()
@@ -966,6 +1150,7 @@ class StrmGenerator:
                             if note not in self._sync_notes:
                                 self._sync_notes.append(note)
                             continue
+                        candidate_key = (pan_full_path, str(Path(local_path)))
                         if self._use_rust:
                             rust_items.append(
                                 self._build_rust_item(
@@ -975,6 +1160,11 @@ class StrmGenerator:
                                     pickcode,
                                     attr.get("sha1", ""),
                                 )
+                            )
+                            files_by_candidate[candidate_key] = (
+                                local_strm_path,
+                                pickcode,
+                                False,
                             )
                         else:
                             if not self._ensure_strm_file(local_strm_path, pickcode):
@@ -989,6 +1179,7 @@ class StrmGenerator:
                             "local_strm_path": str(local_strm_path),
                             "sha1": attr.get("sha1", ""),
                             "parent_id": pan_path,
+                            "_candidate_key": candidate_key,
                         })
                         self._set_progress(
                             "scanning",
@@ -1007,48 +1198,65 @@ class StrmGenerator:
                         scanned_roots.add(pan_path)
 
             if self._use_rust and rust_items:
-                files_by_pan_path = {
-                    f["pan_path"]: (Path(f["local_strm_path"]), f["pickcode"], False)
-                    for f in all_files
-                }
-                failed_rust_paths = self._process_rust_batch(
-                    rust_items, files_by_pan_path
+                failed_rust_candidates = self._process_rust_batch(
+                    rust_items, files_by_candidate
                 )
-                if failed_rust_paths:
+                if failed_rust_candidates:
+                    failed_pickcodes = {
+                        files_by_candidate[candidate_key][1]
+                        for candidate_key in failed_rust_candidates
+                        if candidate_key in files_by_candidate
+                    }
+                    successful_pickcodes = {
+                        record["pickcode"]
+                        for record in all_files
+                        if record["_candidate_key"] not in failed_rust_candidates
+                    }
                     all_files = [
                         record
                         for record in all_files
-                        if record["pan_path"] not in failed_rust_paths
+                        if record["_candidate_key"] not in failed_rust_candidates
                     ]
-                    total_failed += len(failed_rust_paths)
+                    total_failed += len(failed_pickcodes - successful_pickcodes)
 
+            unique_files: Dict[str, Dict[str, Any]] = {}
+            for record in all_files:
+                unique_files[record["pickcode"]] = record
+            all_files = [
+                {
+                    key: value
+                    for key, value in record.items()
+                    if key != "_candidate_key"
+                }
+                for record in unique_files.values()
+            ]
             if all_files:
                 db.batch_add_files(all_files)
-                total_new = len(all_files)
+            total_new = len(all_files)
             total_count = total_new
 
-            for failed_root in failed_roots:
-                db.clear_empty_cleanup_pending(failed_root)
+            self._clear_failed_root_pending(path_mappings, failed_roots)
             if not self._cleanup_deleted or self._cancel_flag.is_set():
                 db.clear_all_empty_cleanup_pending()
             else:
-                cleanup_roots = scanned_roots
-                if not all_files and (
-                    total_failed or not self._all_enabled_roots_scanned(path_mappings, scanned_roots)
+                mapping_roots = {
+                    mapping["from"]
+                    for mapping in path_mappings
+                    if mapping.get("enabled") is not False and mapping.get("from")
+                }
+                for pan_path in _cleanup_roots_for_mappings(
+                    path_mappings, scanned_roots, failed_roots
                 ):
-                    cleanup_roots = set()
-                for mapping in path_mappings:
-                    if mapping.get("enabled") is False:
-                        continue
-                    pan_path = mapping["from"]
-                    if pan_path not in cleanup_roots:
-                        continue
+                    if self._cancel_flag.is_set():
+                        break
                     deleted, failed, _ = self._cleanup_root_with_empty_confirmation(
                         pan_path,
                         history_id,
                         root_file_counts.get(pan_path, 0),
                         seen_pickcodes,
                         conflicting_paths,
+                        mapping_roots,
+                        failed_roots,
                     )
                     total_deleted += deleted
                     total_failed += failed
@@ -1158,8 +1366,9 @@ class StrmGenerator:
 
             all_new_files = []
             seen_pickcodes: set = set()
+            unchanged_pickcodes: set = set()
             rust_items = []
-            files_by_pan_path: Dict[str, Tuple[Path, str, bool]] = {}
+            files_by_candidate: Dict[Tuple[str, str], Tuple[Path, str, bool]] = {}
             renames: List[Tuple[Dict[str, Any], Path, Path]] = []
             pending_aux: List[Tuple[str, str, str, str, str, str]] = []
             all_existing: Dict[str, Dict] = {}
@@ -1228,6 +1437,7 @@ class StrmGenerator:
                             continue
                         local_strm_path = local_strm_path_orig.with_suffix(".strm")
                         self._assert_local_containment(local_strm_path)
+                        candidate_key = (pan_full_path, str(Path(local_path)))
 
                         existing = all_existing.get(pickcode)
                         if existing is None:
@@ -1249,7 +1459,7 @@ class StrmGenerator:
                                         sha1,
                                     )
                                 )
-                                files_by_pan_path[pan_full_path] = (
+                                files_by_candidate[candidate_key] = (
                                     local_strm_path,
                                     pickcode,
                                     False,
@@ -1267,6 +1477,7 @@ class StrmGenerator:
                                 "local_strm_path": str(local_strm_path),
                                 "sha1": sha1,
                                 "parent_id": pan_path,
+                                "_candidate_key": candidate_key,
                             })
                             total_new += 1
                         else:
@@ -1290,7 +1501,7 @@ class StrmGenerator:
                                             sha1,
                                         )
                                     )
-                                    files_by_pan_path[pan_full_path] = (
+                                    files_by_candidate[candidate_key] = (
                                         local_strm_path,
                                         pickcode,
                                         True,
@@ -1310,6 +1521,7 @@ class StrmGenerator:
                                     "local_strm_path": str(local_strm_path),
                                     "sha1": sha1,
                                     "parent_id": pan_path,
+                                    "_candidate_key": candidate_key,
                                 })
                                 total_changed += 1
                             elif path_changed or pan_changed:
@@ -1333,6 +1545,7 @@ class StrmGenerator:
                                     "local_strm_path": str(local_strm_path),
                                     "sha1": sha1,
                                     "parent_id": pan_path,
+                                    "_candidate_key": candidate_key,
                                 })
                                 total_changed += 1
                             else:
@@ -1343,10 +1556,59 @@ class StrmGenerator:
                                     if not self._ensure_strm_file(local_strm_path, pickcode):
                                         total_failed += 1
                                         continue
+                                    all_new_files.append({
+                                        "pickcode": pickcode,
+                                        "file_name": name,
+                                        "file_size": attr.get("size", 0),
+                                        "file_type": ext,
+                                        "pan_path": pan_full_path,
+                                        "local_strm_path": str(local_strm_path),
+                                        "sha1": sha1,
+                                        "parent_id": pan_path,
+                                        "_candidate_key": candidate_key,
+                                    })
+                                    total_changed += 1
+                                elif not _strm_has_pickcode(
+                                    local_strm_path, pickcode, self._url_prefix
+                                ):
+                                    if not self._claim_local_path(
+                                        local_strm_path,
+                                        pickcode,
+                                        path_owners,
+                                        conflicting_paths,
+                                    ):
+                                        total_failed += 1
+                                        continue
+                                    if self._overwrite_mode != "always":
+                                        total_failed += 1
+                                        note = (
+                                            f"STRM 归属不符，按覆盖策略保留: "
+                                            f"{local_strm_path}"
+                                        )
+                                        logger.warning(note)
+                                        if note not in self._sync_notes:
+                                            self._sync_notes.append(note)
+                                        continue
+                                    if not self._ensure_strm_file(
+                                        local_strm_path, pickcode, force=True
+                                    ):
+                                        total_failed += 1
+                                        continue
+                                    all_new_files.append({
+                                        "pickcode": pickcode,
+                                        "file_name": name,
+                                        "file_size": attr.get("size", 0),
+                                        "file_type": ext,
+                                        "pan_path": pan_full_path,
+                                        "local_strm_path": str(local_strm_path),
+                                        "sha1": sha1,
+                                        "parent_id": pan_path,
+                                        "_candidate_key": candidate_key,
+                                    })
                                     total_changed += 1
                                 else:
-                                    total_unchanged += 1
-                        processed = total_new + total_changed + total_unchanged
+                                    unchanged_pickcodes.add(pickcode)
+                        processed = total_new + total_changed + len(unchanged_pickcodes)
                         self._set_progress(
                             "scanning",
                             current=processed,
@@ -1363,8 +1625,7 @@ class StrmGenerator:
                     if not self._cancel_flag.is_set():
                         scanned_roots.add(pan_path)
 
-            for failed_root in failed_roots:
-                db.clear_empty_cleanup_pending(failed_root)
+            self._clear_failed_root_pending(path_mappings, failed_roots)
             if not self._cleanup_deleted or self._cancel_flag.is_set():
                 db.clear_all_empty_cleanup_pending()
                 deleted_pickcodes = [
@@ -1384,18 +1645,24 @@ class StrmGenerator:
                     if note not in self._sync_notes:
                         self._sync_notes.append(note)
             else:
-                for mapping in path_mappings:
-                    if mapping.get("enabled") is False:
-                        continue
-                    pan_path = mapping["from"]
-                    if pan_path not in scanned_roots:
-                        continue
+                mapping_roots = {
+                    mapping["from"]
+                    for mapping in path_mappings
+                    if mapping.get("enabled") is not False and mapping.get("from")
+                }
+                for pan_path in _cleanup_roots_for_mappings(
+                    path_mappings, scanned_roots, failed_roots
+                ):
+                    if self._cancel_flag.is_set():
+                        break
                     deleted, failed, _ = self._cleanup_root_with_empty_confirmation(
                         pan_path,
                         history_id,
                         root_file_counts.get(pan_path, 0),
                         seen_pickcodes,
                         conflicting_paths,
+                        mapping_roots,
+                        failed_roots,
                     )
                     total_deleted += deleted
                     total_failed += failed
@@ -1418,29 +1685,50 @@ class StrmGenerator:
                     self._try_download_aux(*aux_args)
 
             if self._use_rust and rust_items:
-                failed_rust_paths = self._process_rust_batch(
-                    rust_items, files_by_pan_path
+                failed_rust_candidates = self._process_rust_batch(
+                    rust_items, files_by_candidate
                 )
-                if failed_rust_paths:
+                if failed_rust_candidates:
                     failed_records = [
                         record
                         for record in all_new_files
-                        if record["pan_path"] in failed_rust_paths
+                        if record["_candidate_key"] in failed_rust_candidates
                     ]
-                    failed_new = sum(
-                        1
-                        for record in failed_records
-                        if record["pickcode"] not in all_existing
-                    )
-                    failed_changed = len(failed_records) - failed_new
+                    failed_pickcodes = {
+                        record["pickcode"] for record in failed_records
+                    }
+                    successful_pickcodes = {
+                        record["pickcode"]
+                        for record in all_new_files
+                        if record["_candidate_key"] not in failed_rust_candidates
+                    }
                     all_new_files = [
                         record
                         for record in all_new_files
-                        if record["pan_path"] not in failed_rust_paths
+                        if record["_candidate_key"] not in failed_rust_candidates
                     ]
-                    total_new -= failed_new
-                    total_changed -= failed_changed
-                    total_failed += len(failed_records)
+                    total_failed += len(failed_pickcodes - successful_pickcodes)
+
+            unique_new_files: Dict[str, Dict[str, Any]] = {}
+            for record in all_new_files:
+                unique_new_files[record["pickcode"]] = record
+            all_new_files = [
+                {
+                    key: value
+                    for key, value in record.items()
+                    if key != "_candidate_key"
+                }
+                for record in unique_new_files.values()
+            ]
+            total_new = sum(
+                1 for record in all_new_files if record["pickcode"] not in all_existing
+            )
+            total_changed = sum(
+                1 for record in all_new_files if record["pickcode"] in all_existing
+            )
+            total_unchanged = len(
+                unchanged_pickcodes - {record["pickcode"] for record in all_new_files}
+            )
 
             self._set_progress("processing", message="正在写入数据库...")
             if all_new_files:
@@ -2007,7 +2295,7 @@ class StrmGenerator:
         self._assert_local_containment(strm_path)
         target_exists = strm_path.exists() or strm_path.is_symlink()
         if target_exists and self._overwrite_mode == "never":
-            if _strm_has_pickcode(strm_path, pickcode):
+            if _strm_has_pickcode(strm_path, pickcode, self._url_prefix):
                 if not force:
                     return True
             elif not force:
@@ -2019,11 +2307,36 @@ class StrmGenerator:
                 return False
         if not self._url_prefix:
             raise ValueError("未配置 STRM 跳转地址，请先在 P115 配置中填写服务地址")
+        try:
+            parsed_prefix = urlsplit(self._url_prefix)
+        except ValueError as e:
+            raise ValueError("STRM 跳转地址格式无效") from e
+        if parsed_prefix.scheme.lower() not in {"http", "https"} or not parsed_prefix.netloc:
+            raise ValueError("STRM 跳转地址必须为带主机的 http/https 地址")
         strm_path.parent.mkdir(parents=True, exist_ok=True)
         self._assert_local_containment(strm_path)
         strm_url = f"{self._url_prefix}/api/v1/plugin/P115StrmHelper/redirect_url?pickcode={pickcode}"
-        strm_path.write_text(strm_url, encoding="utf-8")
-        return _strm_has_pickcode(strm_path, pickcode)
+        tmp_path: Optional[Path] = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=strm_path.parent,
+                prefix=f".{strm_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                tmp_file.write(strm_url)
+            tmp_path.replace(strm_path)
+        except Exception:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+        return _strm_has_pickcode(strm_path, pickcode, self._url_prefix)
 
 
 strm_generator: Optional[StrmGenerator] = None

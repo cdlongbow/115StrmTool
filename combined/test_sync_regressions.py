@@ -42,6 +42,7 @@ def gen(sg_module, db):
 def _reset_db(db):
     db.conn.execute("DELETE FROM files")
     db.conn.execute("DELETE FROM sync_history")
+    db.clear_all_empty_cleanup_pending()
     db.conn.commit()
 
 
@@ -434,6 +435,7 @@ def test_incremental_unlink_failure_keeps_active(
     assert result["failed"] == 1
     assert old_path.exists()
     assert db.get_file_by_pickcode("pc1") is not None
+    assert db.get_empty_cleanup_pending("/media") is not None
 
 
 @pytest.mark.parametrize("sync_type", ["full", "incremental"])
@@ -602,6 +604,7 @@ def test_sidecar_unlink_failure_keeps_media_record_active(
     assert not old_path.exists()
     assert sidecar_path.exists()
     assert db.get_file_by_pickcode("pc1") is not None
+    assert db.get_empty_cleanup_pending("/media") is not None
 
 
 def test_incremental_restores_strm_after_sidecar_failure(
@@ -1031,3 +1034,249 @@ def test_mapping_to_change_triggers_strm_migration(
     assert (new_root / "keep.strm").exists()
     record = db.get_file_by_pickcode("pc1")
     assert record["local_strm_path"] == str(new_root / "keep.strm")
+
+
+@pytest.mark.parametrize("mapping_kind", ["duplicate", "overlap"])
+def test_empty_root_confirmation_not_bypassed_by_repeated_mappings(
+    sg_module, gen, db, tmp_path, monkeypatch, mapping_kind
+):
+    _reset_db(db)
+    gen._cleanup_deleted = True
+    old_path = tmp_path / "old.strm"
+    if mapping_kind == "overlap":
+        old_path = tmp_path / "sub" / "old.strm"
+        old_path.parent.mkdir()
+        pan_path = "/media/sub/old.mp4"
+        mappings = [
+            {"from": "/media", "to": str(tmp_path)},
+            {"from": "/media/sub", "to": str(tmp_path / "sub")},
+        ]
+        pending_root = "/media/sub"
+    else:
+        pan_path = "/media/old.mp4"
+        mappings = [
+            {"from": "/media", "to": str(tmp_path)},
+            {"from": "/media", "to": str(tmp_path)},
+        ]
+        pending_root = "/media"
+    _write_strm(old_path, "pc1")
+    db.batch_add_files([_record("pc1", "old.mp4", pan_path, old_path)])
+    monkeypatch.setattr(sg_module, "_iter_files_115", _fake_iter([]))
+
+    first = gen.full_sync(mappings)
+
+    assert first["deleted"] == 0
+    assert old_path.exists()
+    assert db.get_file_by_pickcode("pc1") is not None
+    assert db.get_empty_cleanup_pending(pending_root) is not None
+
+    second = gen.full_sync(mappings)
+
+    assert second["deleted"] == 1
+    assert not old_path.exists()
+    assert db.get_empty_cleanup_pending(pending_root) is None
+
+
+@pytest.mark.parametrize("sync_type", ["full", "incremental"])
+def test_failed_descendant_root_breaks_ancestor_confirmation_chain(
+    sg_module, gen, db, tmp_path, monkeypatch, sync_type
+):
+    _reset_db(db)
+    gen._cleanup_deleted = True
+    parent_path = tmp_path / "parent.strm"
+    child_path = tmp_path / "sub" / "child.strm"
+    child_path.parent.mkdir()
+    _write_strm(parent_path, "parent-pc")
+    _write_strm(child_path, "child-pc")
+    db.batch_add_files([
+        _record("parent-pc", "parent.mp4", "/media/parent.mp4", parent_path),
+        _record("child-pc", "child.mp4", "/media/sub/child.mp4", child_path),
+    ])
+    _mark_empty_confirmed(db, "/media")
+    _mark_empty_confirmed(db, "/media/sub")
+    gen._resolve_pan_path = MagicMock(side_effect=lambda path: 1 if path == "/media" else 2)
+
+    def scan_by_root(client, cid):
+        if cid == 2:
+            raise RuntimeError("child scan failed")
+        return iter(())
+
+    monkeypatch.setattr(sg_module, "_iter_files_115", scan_by_root)
+    mappings = [
+        {"from": "/media", "to": str(tmp_path)},
+        {"from": "/media/sub", "to": str(tmp_path / "sub")},
+    ]
+
+    result = (
+        gen.full_sync(mappings)
+        if sync_type == "full"
+        else gen.incremental_sync(mappings)
+    )
+
+    assert result["failed"] == 1
+    assert result["deleted"] == 0
+    assert parent_path.exists()
+    assert child_path.exists()
+    assert db.get_file_by_pickcode("parent-pc") is not None
+    assert db.get_file_by_pickcode("child-pc") is not None
+    assert db.get_empty_cleanup_pending("/media") is None
+    assert db.get_empty_cleanup_pending("/media/sub") is None
+
+
+def test_cleanup_cancel_after_unlink_preserves_remaining_records(
+    sg_module, gen, db, tmp_path, monkeypatch
+):
+    _reset_db(db)
+    gen._cleanup_deleted = True
+    first_path = tmp_path / "first.strm"
+    second_path = tmp_path / "second.strm"
+    _write_strm(first_path, "pc1")
+    _write_strm(second_path, "pc2")
+    db.batch_add_files([
+        _record("pc1", "first.mp4", "/media/first.mp4", first_path),
+        _record("pc2", "second.mp4", "/media/second.mp4", second_path),
+    ])
+    _mark_empty_confirmed(db)
+    monkeypatch.setattr(sg_module, "_iter_files_115", _fake_iter([]))
+    original_unlink = Path.unlink
+
+    def unlink_then_cancel(path, *args, **kwargs):
+        result = original_unlink(path, *args, **kwargs)
+        if path == first_path:
+            gen.cancel()
+        return result
+
+    monkeypatch.setattr(Path, "unlink", unlink_then_cancel)
+
+    result = gen.incremental_sync([{"from": "/media", "to": str(tmp_path)}])
+
+    assert result["cancelled"] is True
+    assert result["deleted"] == 0
+    assert result["failed"] == 0
+    assert not first_path.exists()
+    assert second_path.exists()
+    assert db.get_file_by_pickcode("pc1") is not None
+    assert db.get_file_by_pickcode("pc2") is not None
+    assert db.get_empty_cleanup_pending("/media") is not None
+
+
+def test_atomic_strm_replace_failure_preserves_target_and_cleans_temp(
+    gen, tmp_path, monkeypatch
+):
+    target = tmp_path / "movie.strm"
+    target.write_text("old-content", encoding="utf-8")
+    monkeypatch.setattr(
+        Path, "replace", MagicMock(side_effect=OSError("replace failed"))
+    )
+
+    with pytest.raises(OSError, match="replace failed"):
+        gen._ensure_strm_file(target, "pc1", force=True)
+
+    assert target.read_text(encoding="utf-8") == "old-content"
+    assert list(tmp_path.glob(f".{target.name}.*.tmp")) == []
+
+
+def test_invalid_strm_prefix_preserves_existing_target(gen, tmp_path):
+    target = tmp_path / "movie.strm"
+    target.write_text("old-content", encoding="utf-8")
+    gen._url_prefix = "file:///redirect"
+
+    with pytest.raises(ValueError, match="http/https"):
+        gen._ensure_strm_file(target, "pc1", force=True)
+
+    assert target.read_text(encoding="utf-8") == "old-content"
+    assert list(tmp_path.glob(f".{target.name}.*.tmp")) == []
+
+
+@pytest.mark.parametrize("overwrite_mode", ["never", "always"])
+def test_incremental_unchanged_rechecks_strm_ownership(
+    sg_module, gen, db, tmp_path, monkeypatch, overwrite_mode
+):
+    _reset_db(db)
+    gen._overwrite_mode = overwrite_mode
+    target = tmp_path / "movie.strm"
+    _write_strm(target, "other-pc")
+    db.batch_add_files([
+        _record("pc1", "movie.mp4", "/media/movie.mp4", target)
+    ])
+    monkeypatch.setattr(
+        sg_module,
+        "_iter_files_115",
+        _fake_iter([_attr("movie.mp4", "pc1", "/media/movie.mp4")]),
+    )
+
+    result = gen.incremental_sync([{"from": "/media", "to": str(tmp_path)}])
+
+    assert result["unchanged"] == 0
+    if overwrite_mode == "always":
+        assert result["changed"] == 1
+        assert result["failed"] == 0
+        assert "pickcode=pc1" in target.read_text(encoding="utf-8")
+    else:
+        assert result["changed"] == 0
+        assert result["failed"] == 1
+        assert "pickcode=other-pc" in target.read_text(encoding="utf-8")
+    assert db.get_file_by_pickcode("pc1") is not None
+
+
+def test_sidecar_enumeration_failure_preserves_record_and_pending(
+    sg_module, gen, db, tmp_path, monkeypatch
+):
+    _reset_db(db)
+    gen._cleanup_deleted = True
+    target = tmp_path / "movie.strm"
+    sidecar = tmp_path / "movie.nfo"
+    _write_strm(target, "pc1")
+    sidecar.write_text("nfo", encoding="utf-8")
+    db.batch_add_files([
+        _record("pc1", "movie.mp4", "/media/movie.mp4", target)
+    ])
+    _mark_empty_confirmed(db)
+    monkeypatch.setattr(sg_module, "_iter_files_115", _fake_iter([]))
+    original_iterdir = Path.iterdir
+
+    def fail_target_iterdir(path):
+        if path == tmp_path:
+            raise PermissionError("denied")
+        return original_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", fail_target_iterdir)
+
+    result = gen.incremental_sync([{"from": "/media", "to": str(tmp_path)}])
+
+    assert result["deleted"] == 0
+    assert result["failed"] == 1
+    assert target.exists()
+    assert sidecar.exists()
+    assert db.get_file_by_pickcode("pc1") is not None
+    assert db.get_empty_cleanup_pending("/media") is not None
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "ftp://127.0.0.1:3333/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pc1",
+        "file:///api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pc1",
+        "http:///api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pc1",
+        "/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pc1",
+    ],
+)
+def test_strm_ownership_requires_http_url_with_host(sg_module, tmp_path, content):
+    target = tmp_path / "movie.strm"
+    target.write_text(content, encoding="utf-8")
+
+    assert sg_module._strm_has_pickcode(target, "pc1") is False
+
+
+def test_strm_ownership_checks_configured_host_and_path(sg_module, gen, tmp_path):
+    target = tmp_path / "movie.strm"
+    prefix = "http://127.0.0.1:3333"
+    valid_path = "/api/v1/plugin/P115StrmHelper/redirect_url?pickcode=pc1"
+    target.write_text(prefix + valid_path, encoding="utf-8")
+    assert sg_module._strm_has_pickcode(target, "pc1", prefix) is True
+
+    target.write_text("http://other-host:3333" + valid_path, encoding="utf-8")
+    assert sg_module._strm_has_pickcode(target, "pc1", prefix) is False
+
+    target.write_text(prefix + "/redirect?pickcode=pc1", encoding="utf-8")
+    assert sg_module._strm_has_pickcode(target, "pc1", prefix) is False

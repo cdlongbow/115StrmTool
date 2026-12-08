@@ -159,6 +159,78 @@ def test_disabled_same_playback_never_copies():
     assert fetch_pc == PICKCODE
 
 
+def test_disabled_same_playback_ignores_device_sessions():
+    svc = _build_service(False)
+    responses = _request_header_seq(svc, [
+        {"user-agent": UA_FIRST, "x-emby-device-id": "device-a"},
+        {"user-agent": UA_FIRST, "x-emby-device-id": "device-b"},
+    ])
+    assert [response.status_code for response in responses] == [302, 302]
+    svc._client.copy_pickcode.assert_not_called()
+    assert svc._client.get_download_url_with_ua.call_count == 1
+
+
+def test_copy_url_cache_ttl_does_not_outlive_cleanup():
+    svc = _build_service(True)
+
+    async def _run():
+        with patch("redirect_service.COPY_CLEANUP_DELAY", 30.0):
+            transport = httpx.ASGITransport(app=svc.create_app())
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                try:
+                    await client.get(
+                        API_PATH,
+                        params={"pickcode": PICKCODE},
+                        headers={"user-agent": UA_FIRST},
+                    )
+                    second = await client.get(
+                        API_PATH,
+                        params={"pickcode": PICKCODE},
+                        headers={"user-agent": UA_SECOND},
+                    )
+                    cached_second = await client.get(
+                        API_PATH,
+                        params={"pickcode": PICKCODE},
+                        headers={"user-agent": UA_SECOND},
+                    )
+                    entries = [
+                        entry
+                        for key, entry in svc._cache._data.items()
+                        if key.startswith(PICKCODE + ":")
+                    ]
+                    copy_entry = next(
+                        entry for entry in entries if entry[0][2] is not None
+                    )
+                    remaining = copy_entry[1] - time.monotonic()
+                    assert 0 < remaining <= 30.0
+                    assert second.headers["x-strm-copy-cache-ttl"] == "29.0"
+                    assert cached_second.headers["x-strm-copy-cache-ttl"] == "29.0"
+                    assert svc._client.get_download_url_with_ua.call_count == 2
+                finally:
+                    await svc.aclose()
+
+    asyncio.run(_run())
+
+
+def test_lifespan_close_cancels_waits_and_deletes_pending_copy():
+    svc = _build_service(True)
+
+    async def _run():
+        svc._schedule_copy_cleanup(COPY_PC)
+        task = next(iter(svc._cleanup_tasks))
+        app = svc.create_app()
+        async with app.router.lifespan_context(app):
+            assert not task.done()
+        assert task.cancelled()
+        assert svc._cleanup_tasks == set()
+        assert svc._pending_cleanup == set()
+
+    asyncio.run(_run())
+    svc._client.delete_file.assert_called_once_with(COPY_PC)
+
+
 def test_copy_uses_stable_dir_pid():
     svc = _build_service(True)
     svc._copy_dir_pids = {}

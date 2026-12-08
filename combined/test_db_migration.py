@@ -232,3 +232,18 @@ def test_migration_2_is_idempotent():
     Database(path).conn.close()
     after = _unique_pickcode_indexes(path)
     assert before == after
+
+
+def test_active_file_query_includes_parent_id():
+    from database import Database
+
+    db = Database(_new_path())
+    row = _file_row("parent-pc", pan_path="/movies/sub/a.mp4")
+    row["parent_id"] = "/movies/sub"
+    db.batch_add_files([row])
+
+    records = db.get_active_files_by_parent("/movies")
+
+    assert len(records) == 1
+    assert records[0]["parent_id"] == "/movies/sub"
+    db.conn.close()

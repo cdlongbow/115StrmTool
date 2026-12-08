@@ -13,6 +13,7 @@ from asyncio import (
 from contextlib import asynccontextmanager
 from hashlib import sha256
 from ipaddress import ip_address
+from math import isfinite
 from re import IGNORECASE, compile as re_compile, search as re_search, sub as re_sub
 from time import monotonic, time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -24,6 +25,7 @@ from utils import (
     PlaybackLogDeduper,
     describe_headers,
     describe_media_url,
+    get_internal_service_token,
     media_diag_enabled,
 )
 
@@ -667,6 +669,80 @@ def _build_media_upstream_headers(request: Request) -> dict[str, str]:
     }
 
 
+def _is_trusted_redirect_url(url: str, redirect_url_prefix: str) -> bool:
+    """
+    判断目标是否位于配置的跳转服务 origin 与路径前缀内
+
+    :param url (str): 待请求的 STRM 跳转地址
+    :param redirect_url_prefix (str): 配置的跳转服务地址前缀
+
+    :return bool: 目标 scheme、主机、端口与路径前缀均匹配时返回 True
+    """
+    if not url or not redirect_url_prefix:
+        return False
+    try:
+        target = urlsplit(url)
+        prefix = urlsplit(redirect_url_prefix)
+        target_port = target.port or (443 if target.scheme == "https" else 80)
+        prefix_port = prefix.port or (443 if prefix.scheme == "https" else 80)
+    except (TypeError, ValueError):
+        return False
+    if target.scheme not in ("http", "https") or prefix.scheme not in ("http", "https"):
+        return False
+    if not target.hostname or not prefix.hostname:
+        return False
+    if target.username is not None or target.password is not None:
+        return False
+    if prefix.username is not None or prefix.password is not None:
+        return False
+    if target.scheme != prefix.scheme or target.hostname.lower() != prefix.hostname.lower():
+        return False
+    if target_port != prefix_port:
+        return False
+    prefix_path = prefix.path.rstrip("/")
+    if not prefix_path:
+        return True
+    target_path = target.path or "/"
+    return target_path == prefix_path or target_path.startswith(prefix_path + "/")
+
+
+def _build_redirect_headers(
+    request: Request, target_url: str, redirect_url_prefix: str
+) -> dict[str, str]:
+    """
+    构建跳转服务请求头，仅向配置的跳转服务传播内部会话身份
+
+    :param request (Request): 当前播放请求
+    :param target_url (str): 本次跳转服务地址
+    :param redirect_url_prefix (str): 配置的跳转服务地址前缀
+
+    :return Dict: 安全媒体请求头及可信目标专属内部头
+    """
+    headers = _build_media_upstream_headers(request)
+    if _is_trusted_redirect_url(target_url, redirect_url_prefix):
+        headers["x-strm-session-id"] = _playback_session_id(request)
+        headers["x-strm-client-ip"] = _real_client_ip(request)
+        headers["x-strm-internal-token"] = get_internal_service_token()
+    return headers
+
+
+def _copy_cache_ttl_from_headers(headers) -> Optional[float]:
+    """
+    从可信跳转服务响应中解析副本直链缓存上限
+
+    :param headers: 跳转服务响应头
+    :return float: 副本缓存秒数，缺失或非法时返回 None
+    """
+    raw = headers.get("x-strm-copy-cache-ttl")
+    if raw is None:
+        return None
+    try:
+        ttl = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return ttl if isfinite(ttl) and ttl >= 0 else None
+
+
 def _api_key_hash(api_key: str | None) -> str:
     """
     生成 Emby 查询令牌的稳定摘要，用于隔离缓存会话
@@ -902,6 +978,7 @@ def create_app(
     external_player_url: bool = False,
     external_player_list: List[str] | None = None,
     playback_mode: str = "disabled",
+    redirect_url_prefix: str = "",
 ) -> FastAPI:
     """
     创建 Emby 反向代理 FastAPI 应用
@@ -911,11 +988,15 @@ def create_app(
     :param external_player_url (bool): 是否启用外部播放器链接注入
     :param external_player_list (List): 要注入的外部播放器 key 列表；为空时使用全部
     :param playback_mode (str): 播放模式 disabled / redirect / stream_proxy，非法值回落 disabled
+    :param redirect_url_prefix (str): 配置的跳转服务地址前缀，用于内部会话头白名单
 
     :return FastAPI: 配置好的 FastAPI 应用实例
     """
     emby_host = emby_host.rstrip("/")
     pin_rules = pin_rules or []
+    redirect_url_prefix = (
+        redirect_url_prefix.strip() if isinstance(redirect_url_prefix, str) else ""
+    )
     mode_value = (playback_mode or "").strip().lower() if isinstance(playback_mode, str) else ""
     if mode_value in PLAYBACK_MODE_VALUES:
         playback_mode_enum = PlaybackMode(mode_value)
@@ -1059,9 +1140,9 @@ def create_app(
         client: AsyncClient,
         url: str,
         headers: dict[str, str],
-    ) -> Tuple[str, bool]:
+    ) -> Tuple[str, bool, Optional[float]]:
         """
-        通过单次 HEAD 请求跟随 115 跳转，返回 CDN 直链
+        通过单次 HEAD 请求跟随 115 跳转，返回 CDN 直链与副本缓存上限
 
         使用 follow_redirects=False 手动读取 Location 头，HEAD 请求只落在
         重定向链的起点 URL，不会跟随到 CDN，避免 CDN 收到与播放器
@@ -1071,7 +1152,7 @@ def create_app(
         :param url: 起始 URL
         :param headers: 请求头
 
-        :return Tuple: (最终 URL，是否成功解析)；失败时返回原始 url 并标记未解析
+        :return Tuple: (最终 URL，是否成功解析，副本缓存上限)；失败时返回原始 url 并标记未解析
         """
         max_attempts = len(REDIRECT_RESOLVE_TIMEOUTS)
         for attempt, (connect_timeout, read_timeout) in enumerate(
@@ -1083,20 +1164,25 @@ def create_app(
                     headers=headers,
                     timeout=Timeout(read_timeout, connect=connect_timeout),
                 )
+                copy_cache_ttl = (
+                    _copy_cache_ttl_from_headers(resp.headers)
+                    if _is_trusted_redirect_url(url, redirect_url_prefix)
+                    else None
+                )
                 if resp.status_code in (301, 302, 303, 307, 308):
                     location = resp.headers.get("Location")
                     if location:
                         # 相对 Location 必须按本次请求 URL 绝对化，否则下发后基址错位
-                        return urljoin(str(resp.url), location), True
+                        return urljoin(str(resp.url), location), True, copy_cache_ttl
                     logger.warning(
                         "重定向响应缺少 Location 头 url=%s status=%s",
                         describe_media_url(url), resp.status_code,
                     )
-                    return url, False
+                    return url, False, None
                 if resp.status_code >= 400:
                     # 非重定向且非 2xx 说明地址或权限已坏，按未解析短缓存处理
-                    return url, False
-                return str(resp.url), True
+                    return url, False, None
+                return str(resp.url), True, copy_cache_ttl
             except TimeoutException as e:
                 if attempt >= max_attempts:
                     logger.warning(
@@ -1105,7 +1191,7 @@ def create_app(
                         type(e).__name__,
                         exc_info=True,
                     )
-                    return url, False
+                    return url, False, None
                 logger.info(
                     "解析重定向超时，准备重试: url=%s, attempt=%s/%s, connect=%ss, read=%ss, error=%s",
                     describe_media_url(url),
@@ -1121,8 +1207,8 @@ def create_app(
                     describe_media_url(url),
                     exc_info=True,
                 )
-                return url, False
-        return url, False
+                return url, False, None
+        return url, False, None
 
     def _with_refresh_marker(url: str) -> str:
         """给跳转地址加刷新标记，让 302 服务跳过旧直链缓存重新签发"""
@@ -1181,6 +1267,7 @@ def create_app(
             item_id,
             media_source_id,
             user_id or "",
+            _playback_session_id(request),
             _header_hash(request),
             _api_key_hash(api_key),
         )
@@ -1202,6 +1289,7 @@ def create_app(
             item_id,
             media_source_id,
             user_id or "",
+            _playback_session_id(request),
             _header_hash(request),
             _api_key_hash(api_key),
         )
@@ -1287,9 +1375,6 @@ def create_app(
             # 解析重定向链：STRM 中的跳转 URL -> 115 CDN 直链
             # 使用 follow_redirects=False 避免实际请求 CDN
             client_no_follow = request.app.state.http_client_no_follow
-            fwd_headers = _build_media_upstream_headers(request)
-            fwd_headers["X-STRM-Session-Id"] = _playback_session_id(request)
-            fwd_headers["X-STRM-Client-IP"] = _real_client_ip(request)
             # 换链/续传场景强制重新签发：否则 302 服务仍返回缓存里的旧地址，
             # 表现为连续 403「换新链」却始终换不到新链
             resolve_url = (
@@ -1297,7 +1382,10 @@ def create_app(
                 if skip_final_url_cache
                 else http_path
             )
-            final_url, resolved = await _resolve_redirect(
+            fwd_headers = _build_redirect_headers(
+                request, resolve_url, redirect_url_prefix
+            )
+            final_url, resolved, copy_cache_ttl = await _resolve_redirect(
                 client_no_follow, resolve_url, fwd_headers
             )
 
@@ -1308,6 +1396,8 @@ def create_app(
                     cache_ttl = _media_url_cache_ttl(
                         final_url, PLAYBACK_URL_CACHE_TTL_SECONDS
                     )
+                    if copy_cache_ttl is not None:
+                        cache_ttl = min(cache_ttl, copy_cache_ttl)
                     if cache_ttl > 0:
                         cache.put(cache_key, (final_url, True), ttl=cache_ttl)
                 elif not skip_final_url_cache:
@@ -1322,6 +1412,8 @@ def create_app(
                 session_ttl = _media_url_cache_ttl(
                     final_url, PLAYBACK_SESSION_CACHE_TTL_SECONDS
                 )
+                if copy_cache_ttl is not None:
+                    session_ttl = min(session_ttl, copy_cache_ttl)
                 if session_ttl > 0:
                     async with session_cache.lock:
                         session_cache.put(
@@ -2068,14 +2160,17 @@ def create_app(
                 strm_cache.put(item_id, strm_sources)
 
         if playback_mode_enum is PlaybackMode.REDIRECT:
-            fwd_headers = _build_media_upstream_headers(request)
             client_no_follow = request.app.state.http_client_no_follow
             for ms in data.get("MediaSources", []):
                 if not isinstance(ms, dict):
                     continue
                 ms_path = ms.get("Path", "")
                 if ms_path.startswith(("http://", "https://")):
-                    final_url, resolved_ok = await _resolve_redirect(
+                    request.state.strm_pickcode = _pickcode_from_url(ms_path)
+                    fwd_headers = _build_redirect_headers(
+                        request, ms_path, redirect_url_prefix
+                    )
+                    final_url, resolved_ok, _ = await _resolve_redirect(
                         client_no_follow, ms_path, fwd_headers
                     )
                     if resolved_ok:
@@ -2092,11 +2187,16 @@ def create_app(
                                 )
                     else:
                         if media_diag_enabled():
-                            logger.info(
-                                "302 直链解析失败诊断: item_id=%s url=%s ua=%s",
-                                item_id, describe_media_url(ms_path),
-                                (fwd_headers.get("user-agent") or "")[:80],
-                            )
+                            if await _playback_log_allowed(
+                                request,
+                                "redirect_resolve_failed",
+                                _playback_log_identifier(request, item_id),
+                            ):
+                                logger.info(
+                                    "302 直链解析失败诊断: item_id=%s url=%s ua=%s",
+                                    item_id, describe_media_url(ms_path),
+                                    (fwd_headers.get("user-agent") or "")[:80],
+                                )
 
         uid = request.query_params.get("UserId")
         if uid:

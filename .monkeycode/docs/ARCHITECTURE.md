@@ -65,7 +65,7 @@ MoviePilot-Windows/
 │   │   └── index.html          # 管理控制面板 SPA
 │   ├── requirements.txt        # 依赖清单
 │   ├── conftest.py             # 测试共享替身定义
-│   └── wheels/                 # 54 个锁包 Wheels（含 cp312/cp314 Rust 轮包，按平台挑选）
+│   └── wheels/                 # 53 个锁包 Wheels（含 cp312/cp314 Rust 轮包，按平台挑选）
 ├── .github/workflows/
 │   └── release.yml             # CI/CD 构建与发布
 └── .monkeycode/docs/           # 项目文档
