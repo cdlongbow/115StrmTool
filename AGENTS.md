@@ -13,14 +13,12 @@ Use **Conventional Commits** format for easier Changelog generation and semantic
 
 [optional body]
 [optional footer]
-
-Co-authored-by: <AI Name> <ai-email@example.com>
 ```
 
 - **type** (required): Commit type; see table below.
 - **scope** (required): Affected scope, e.g. plugin name `p115strmhelper`, `migudiscover`, or area like `ci`, `deps`.
 - **subject** (required): Short description, ~50 chars; no period at the end.
-- **Co-authored-by** (required when AI is involved): Footer line attributing the AI assistant that contributed to the commit; use the **AI agent’s own identity** (its canonical name and email as defined in its system prompt), **not** a hardcoded example. For instance, an agent identifying as "Sisyphus" should use `Sisyphus <sisyphus@ohmyopenCode.com>`, while one identifying as "Cursor Agent" should use `Cursor Agent <cursoragent@cursor.com>`.
+- **Author identity**: All commits and pushes must use the repository owner identity `cdlongbow <1730218335@qq.com>`. Do not add a `Co-authored-by:` footer line for AI assistance.
 
 ### Type Reference
 
@@ -39,20 +37,16 @@ Co-authored-by: <AI Name> <ai-email@example.com>
 
 ```
 feat(p115strmhelper): support MCP tools/list and tools/call
-
-Co-authored-by: Sisyphus <sisyphus@ohmyopenCode.com>
 ```
 
 ```
 fix(p115strmhelper): fix offline task list pagination params
-
-Co-authored-by: Sisyphus <sisyphus@ohmyopenCode.com>
 ```
 
 ### Rules
 
 - Commit messages must be in English; keep language consistent across the repo.
-- **AI Co-author required**: Commits made by or with assistance from an AI coding agent **must** include a `Co-authored-by:` line in the footer. The co-author must use the **AI agent's own identity** (its canonical name and email from its system prompt), not a hardcoded example. Use the agent that has a GitHub account so the co-author is linked correctly.
+- **Repository owner identity**: Commits made by or with assistance from an AI coding agent must be authored as the repository owner `cdlongbow <1730218335@qq.com>`, with no `Co-authored-by:` footer line.
 - One logical change per commit; split unrelated changes into separate commits.
 - For breaking changes, describe in body or footer; use `BREAKING CHANGE:` when needed.
 
@@ -436,7 +430,7 @@ Keep commit subjects descriptive enough to be published verbatim.
 **Before committing:**
 
 - [ ] Message follows type(scope): subject format
-- [ ] Footer includes `Co-authored-by: <AI Name> <email>` when AI contributed
+- [ ] Author identity is `cdlongbow <1730218335@qq.com>` and no `Co-authored-by:` footer was added
 - [ ] New/changed public API has type annotations and docstrings
 - [ ] Imports are ordered correctly; no unused imports
 - [ ] Exception handling and logging are appropriate
@@ -447,4 +441,4 @@ Keep commit subjects descriptive enough to be published verbatim.
 - [ ] No hardcoded secrets (keys, tokens)
 - [ ] Consistent with existing plugin style and MoviePilot conventions
 
-*Last Updated: 2026-06-04*
+*Last Updated: 2026-12-25*
